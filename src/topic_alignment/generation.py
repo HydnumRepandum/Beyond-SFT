@@ -53,6 +53,13 @@ def majority_vote(votes: list[str]) -> str:
     return next(vote for vote in valid if counts[vote] == best)
 
 
+def generation_tag(mode: str, temperature: float = 1.0, num_samples: int = 1) -> str:
+    """File tag for a generation setting, e.g. `greedy` or `sample_t1_n5`."""
+    if mode == "greedy":
+        return "greedy"
+    return f"sample_t{float(temperature):g}_n{int(num_samples)}"
+
+
 def generate_dataframe(
     model,
     tokenizer,

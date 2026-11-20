@@ -3,7 +3,9 @@ from __future__ import annotations
 import gc
 import importlib
 import inspect
+import math
 import os
+import shutil
 import sys
 import types
 from contextlib import contextmanager
@@ -22,9 +24,57 @@ from .modeling import (
 from .utils import ensure_dir, resolve_path, set_global_seed, write_json
 
 
+# Arguments every recent TRL trainer accepts; used only when the real signature is hidden.
+_FALLBACK_TRAINER_KWARGS = {"model", "ref_model", "args", "train_dataset", "eval_dataset", "processing_class"}
+
+
+def _named_init_parameters(callable_obj, expected: set[str]) -> set[str] | None:
+    """Named parameters of a class's real `__init__`.
+
+    Unsloth replaces trainer `__init__` methods with `(self, *args, **kwargs)` wrappers,
+    which hide the real signature. This follows `__wrapped__` and the wrappers' closures
+    until it reaches a function that declares named parameters, at least one of which is
+    an argument we intend to pass (so an unrelated helper in a closure is never mistaken
+    for the constructor).
+    """
+    named_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    pending = [callable_obj.__init__]
+    seen: set[int] = set()
+    while pending:
+        function = pending.pop(0)
+        if id(function) in seen:
+            continue
+        seen.add(id(function))
+        try:
+            parameters = inspect.signature(function, follow_wrapped=False).parameters
+        except (TypeError, ValueError):
+            continue
+        named = {name for name, parameter in parameters.items() if parameter.kind in named_kinds and name != "self"}
+        if named & expected:
+            return named
+        wrapped = getattr(function, "__wrapped__", None)
+        if wrapped is not None:
+            pending.append(wrapped)
+        for cell in getattr(function, "__closure__", None) or ():
+            try:
+                content = cell.cell_contents
+            except ValueError:
+                continue
+            if inspect.isfunction(content) or inspect.ismethod(content):
+                pending.append(content)
+    return None
+
+
 def _filtered_kwargs(callable_obj, kwargs: dict[str, Any]) -> dict[str, Any]:
-    signature = inspect.signature(callable_obj.__init__)
-    return {key: value for key, value in kwargs.items() if key in signature.parameters}
+    accepted = _named_init_parameters(callable_obj, set(kwargs))
+    if accepted is None:
+        accepted = _FALLBACK_TRAINER_KWARGS
+        print(f"[training] could not read the signature of {callable_obj.__name__}; passing {sorted(accepted)} only.")
+    dropped = sorted(key for key in kwargs if key not in accepted)
+    if dropped:
+        # `ref_model` matters: without it TRL may use the base model as the DPO/KTO reference.
+        print(f"[training] {callable_obj.__name__} does not accept {dropped}; they are not passed.")
+    return {key: value for key, value in kwargs.items() if key in accepted}
 
 
 def _strategy_kwargs(args_class, evaluation_strategy: str, save_strategy: str) -> dict[str, Any]:
@@ -39,6 +89,37 @@ def _strategy_kwargs(args_class, evaluation_strategy: str, save_strategy: str) -
     if "do_eval" in parameters:
         kwargs["do_eval"] = evaluation_strategy != "no"
     return kwargs
+
+
+def warmup_step_count(stage_cfg: dict[str, Any], row_count: int) -> int:
+    """Warmup steps implied by `warmup_ratio`, computed the way the HF Trainer does."""
+    ratio = float(stage_cfg.get("warmup_ratio", 0.0))
+    max_steps = int(stage_cfg.get("max_steps", -1))
+    if max_steps > 0:
+        total_steps = max_steps
+    else:
+        batches = math.ceil(int(row_count) / int(stage_cfg["per_device_train_batch_size"]))
+        steps_per_epoch = max(1, batches // int(stage_cfg["gradient_accumulation_steps"]))
+        total_steps = math.ceil(float(stage_cfg["num_train_epochs"]) * steps_per_epoch)
+    return math.ceil(total_steps * ratio)
+
+
+def _warmup_kwargs(args_class, stage_cfg: dict[str, Any], row_count: int) -> dict[str, Any]:
+    """Transformers 5 removed `warmup_ratio`; fall back to an explicit step count there."""
+    if "warmup_ratio" in inspect.signature(args_class.__init__).parameters:
+        return {"warmup_ratio": float(stage_cfg.get("warmup_ratio", 0.0))}
+    return {"warmup_steps": warmup_step_count(stage_cfg, row_count)}
+
+
+def _supported_kwargs(args_class, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Drop arguments this library version no longer accepts, and say so."""
+    parameters = inspect.signature(args_class.__init__).parameters
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return kwargs
+    dropped = sorted(key for key in kwargs if key not in parameters)
+    if dropped:
+        print(f"[training] {args_class.__name__} does not accept {dropped} in this library version; ignoring them.")
+    return {key: value for key, value in kwargs.items() if key in parameters}
 
 
 def _trainer_device_flags() -> dict[str, bool]:
@@ -246,6 +327,35 @@ def _ensure_model_warning_registry(model: Any) -> None:
                 stack.append(nested)
 
 
+def _trainer_manages_peft_reference(trainer_class) -> bool:
+    """Whether this TRL version builds the reference policy itself for PEFT models.
+
+    Recent TRL rejects a `PeftModel` as `ref_model`. Instead, when the policy is a
+    `PeftModel` and no `ref_model` is given, the trainer copies the starting adapter into a
+    frozen adapter named "ref" and uses it as the reference. That is the same reference as
+    before: the SFT adapter for SFT->DPO/KTO, and the base model for a fresh adapter
+    (a zero-initialised LoRA adapter equals the base model).
+    """
+    for cls in inspect.getmro(trainer_class):
+        try:
+            source = inspect.getsource(sys.modules[cls.__module__])
+        except Exception:
+            continue
+        if 'add_adapter("ref"' in source or "cannot be a `PeftModel`" in source:
+            return True
+    return False
+
+
+def _load_reference_model(config: dict[str, Any], trainer_class, start_from: str, sft_adapter_dir):
+    """Frozen reference policy, or None when the trainer manages it (see above)."""
+    if _trainer_manages_peft_reference(trainer_class):
+        print(f"[training] {trainer_class.__name__} keeps its own frozen copy of the starting adapter as reference.")
+        return None
+    if start_from == "base":
+        return load_base_model(config)[0]
+    return load_model_with_adapter(config, sft_adapter_dir, trainable=False)[0]
+
+
 def _import_kto_trainer_classes():
     errors: list[Exception] = []
     for module_name in ["trl", "trl.experimental.kto"]:
@@ -418,6 +528,50 @@ def _write_stage_hyperparameters(run_dir: Path, stage_cfg: dict[str, Any]) -> No
     write_json(run_dir / "stage_hyperparameters.json", {key: stage_cfg[key] for key in keys if key in stage_cfg})
 
 
+def _sft_args_class(config: dict[str, Any], sft_cfg: dict[str, Any]) -> tuple[type, dict[str, Any]]:
+    """Return the SFT arguments class and the SFT-only fields it must carry.
+
+    Current TRL reads `packing`, the text field and the maximum length from `SFTConfig`
+    and ignores them when given to `SFTTrainer`. Passing a plain `TrainingArguments`
+    then lets the library defaults decide, which silently packed several examples into
+    one sequence (54 optimizer steps instead of 375 for 1000 examples over 3 epochs).
+    """
+    try:
+        from trl import SFTConfig
+    except ImportError:
+        SFTConfig = None
+    if SFTConfig is None or "packing" not in inspect.signature(SFTConfig.__init__).parameters:
+        from transformers import TrainingArguments
+
+        return TrainingArguments, {}
+    max_length = int(config["model"]["max_seq_length"])
+    fields = {
+        "dataset_text_field": "sft_text",
+        "packing": bool(sft_cfg["packing"]),
+        "padding_free": False,
+        "max_length": max_length,
+        "max_seq_length": max_length,
+        "dataset_num_proc": 1,
+    }
+    return SFTConfig, fields
+
+
+def _check_one_sequence_per_example(trainer, expected_rows: int, packing: bool) -> None:
+    """Fail before training if the library merged or dropped training examples."""
+    dataset = getattr(trainer, "train_dataset", None)
+    try:
+        prepared_rows = len(dataset)
+    except TypeError:
+        return
+    print(f"[training] SFT dataset: {expected_rows} examples -> {prepared_rows} training sequences.")
+    if not packing and prepared_rows != expected_rows:
+        raise RuntimeError(
+            f"SFT expected one training sequence per example ({expected_rows}) but the trainer "
+            f"prepared {prepared_rows}. The library is packing or filtering examples; check the "
+            "SFTConfig fields packing/padding_free/max_length for this TRL/Unsloth version."
+        )
+
+
 def _sft_formatting_func(example: dict[str, Any]) -> list[str]:
     text = example["sft_text"]
     if isinstance(text, list):
@@ -455,14 +609,16 @@ def train_sft(
 
     sft_cfg = {"max_steps": -1, **config["sft"], **(stage_cfg or {})}
     _write_stage_hyperparameters(run_dir, sft_cfg)
-    training_args = TrainingArguments(
+    args_class, sft_specific = _sft_args_class(config, sft_cfg)
+    training_args = args_class(**_supported_kwargs(args_class, dict(
+        **sft_specific,
         output_dir=str(ensure_dir(run_dir / "trainer")),
         num_train_epochs=float(sft_cfg["num_train_epochs"]),
         max_steps=int(sft_cfg["max_steps"]),
         per_device_train_batch_size=int(sft_cfg["per_device_train_batch_size"]),
         gradient_accumulation_steps=int(sft_cfg["gradient_accumulation_steps"]),
         learning_rate=float(sft_cfg["learning_rate"]),
-        warmup_ratio=float(sft_cfg["warmup_ratio"]),
+        **_warmup_kwargs(args_class, sft_cfg, len(train_df)),
         weight_decay=float(sft_cfg["weight_decay"]),
         logging_steps=int(sft_cfg["logging_steps"]),
         save_total_limit=int(sft_cfg["save_total_limit"]),
@@ -472,12 +628,12 @@ def train_sft(
         run_name=_tracking_run_name(config, run_dir),
         remove_unused_columns=False,
         **_strategy_kwargs(
-            TrainingArguments,
+            args_class,
             evaluation_strategy=str(sft_cfg["evaluation_strategy"]),
             save_strategy=str(sft_cfg["save_strategy"]),
         ),
         **_trainer_device_flags(),
-    )
+    )))
     trainer_kwargs = {
         "model": model,
         "tokenizer": tokenizer,
@@ -485,13 +641,18 @@ def train_sft(
         "args": training_args,
         "train_dataset": train_dataset,
         "eval_dataset": None,
-        "dataset_text_field": "sft_text",
-        "formatting_func": _sft_formatting_func,
-        "max_seq_length": int(config["model"]["max_seq_length"]),
-        "packing": bool(sft_cfg["packing"]),
         "dataset_num_proc": 1,
     }
+    if not sft_specific:
+        # Older TRL: these were SFTTrainer arguments rather than SFTConfig fields.
+        trainer_kwargs.update(
+            dataset_text_field="sft_text",
+            formatting_func=_sft_formatting_func,
+            max_seq_length=int(config["model"]["max_seq_length"]),
+            packing=bool(sft_cfg["packing"]),
+        )
     trainer = SFTTrainer(**_filtered_kwargs(SFTTrainer, trainer_kwargs))
+    _check_one_sequence_per_example(trainer, len(train_df), bool(sft_cfg["packing"]))
     train_result = trainer.train()
 
     adapter_dir = ensure_dir(run_dir / "adapter")
@@ -559,19 +720,19 @@ def train_dpo(
     if start_from == "base":
         policy_model, tokenizer = load_base_model(config)
         policy_model = attach_new_lora_adapter(policy_model, config, seed=seed)
-        reference_model, _ = load_base_model(config)
     elif start_from == "sft":
         if sft_adapter_dir is None:
             raise ValueError("SFT adapter directory is required for SFT->DPO training.")
         policy_model, tokenizer = load_model_with_adapter(config, sft_adapter_dir, trainable=True)
-        reference_model, _ = load_model_with_adapter(config, sft_adapter_dir, trainable=False)
     else:
         raise ValueError(f"Unsupported DPO start point: {start_from}")
 
     _ensure_model_warning_registry(policy_model)
-    _ensure_model_warning_registry(reference_model)
     policy_model = _patch_missing_token_type_ids(config, policy_model)
-    reference_model = _patch_missing_token_type_ids(config, reference_model)
+    reference_model = _load_reference_model(config, DPOTrainer, start_from, sft_adapter_dir)
+    if reference_model is not None:
+        _ensure_model_warning_registry(reference_model)
+        reference_model = _patch_missing_token_type_ids(config, reference_model)
 
     dataset = Dataset.from_pandas(preference_df[["prompt", "chosen", "rejected"]], preserve_index=False)
 
@@ -582,7 +743,7 @@ def train_dpo(
         "per_device_train_batch_size": int(dpo_cfg["per_device_train_batch_size"]),
         "gradient_accumulation_steps": int(dpo_cfg["gradient_accumulation_steps"]),
         "learning_rate": float(dpo_cfg["learning_rate"]),
-        "warmup_ratio": float(dpo_cfg["warmup_ratio"]),
+        **_warmup_kwargs(TrainingArguments, dpo_cfg, len(preference_df)),
         "weight_decay": float(dpo_cfg["weight_decay"]),
         "optim": str(dpo_cfg.get("optim", "adamw_torch")),
         "logging_steps": int(dpo_cfg["logging_steps"]),
@@ -604,7 +765,7 @@ def train_dpo(
     }
 
     if DPOConfig is not None:
-        training_args = DPOConfig(
+        training_args = DPOConfig(**_supported_kwargs(DPOConfig, dict(
             beta=float(dpo_cfg["beta"]),
             loss_type=str(dpo_cfg["loss_type"]),
             max_prompt_length=int(dpo_cfg["max_prompt_length"]),
@@ -615,7 +776,7 @@ def train_dpo(
                 save_strategy=str(dpo_cfg["save_strategy"]),
             ),
             **common_args,
-        )
+        )))
         trainer_kwargs = trainer_specific_kwargs | {"args": training_args}
     else:
         training_args = TrainingArguments(
@@ -634,12 +795,14 @@ def train_dpo(
             "max_length": int(dpo_cfg["max_length"]),
         }
 
-    with _force_text_only_trainer_path(config, policy_model, reference_model):
+    with _force_text_only_trainer_path(config, *[m for m in (policy_model, reference_model) if m is not None]):
         trainer = DPOTrainer(**_filtered_kwargs(DPOTrainer, trainer_kwargs))
         train_result = trainer.train()
 
         adapter_dir = ensure_dir(run_dir / "adapter")
         trainer.save_model(str(adapter_dir))
+        # The trainer's frozen "ref" copy of the starting adapter is not needed afterwards.
+        shutil.rmtree(adapter_dir / "ref", ignore_errors=True)
         tokenizer.save_pretrained(str(adapter_dir))
         save_model_metadata(config, run_dir, adapter_dir)
         _save_training_summary(run_dir, dict(train_result.metrics), trainer)
@@ -683,30 +846,30 @@ def train_kto(
     if start_from == "base":
         policy_model, tokenizer = load_base_model(config)
         policy_model = attach_new_lora_adapter(policy_model, config, seed=seed)
-        reference_model, _ = load_base_model(config)
     elif start_from == "sft":
         if sft_adapter_dir is None:
             raise ValueError("SFT adapter directory is required for SFT->KTO training.")
         policy_model, tokenizer = load_model_with_adapter(config, sft_adapter_dir, trainable=True)
-        reference_model, _ = load_model_with_adapter(config, sft_adapter_dir, trainable=False)
     else:
         raise ValueError(f"Unsupported KTO start point: {start_from}")
 
     _ensure_model_warning_registry(policy_model)
-    _ensure_model_warning_registry(reference_model)
     policy_model = _patch_missing_token_type_ids(config, policy_model)
-    reference_model = _patch_missing_token_type_ids(config, reference_model)
+    reference_model = _load_reference_model(config, KTOTrainer, start_from, sft_adapter_dir)
+    if reference_model is not None:
+        _ensure_model_warning_registry(reference_model)
+        reference_model = _patch_missing_token_type_ids(config, reference_model)
 
     dataset = Dataset.from_pandas(kto_df[["prompt", "completion", "label"]], preserve_index=False)
 
-    training_args = KTOConfig(
+    training_args = KTOConfig(**_supported_kwargs(KTOConfig, dict(
         output_dir=str(ensure_dir(run_dir / "trainer")),
         num_train_epochs=float(kto_cfg["num_train_epochs"]),
         max_steps=int(kto_cfg["max_steps"]),
         per_device_train_batch_size=int(kto_cfg["per_device_train_batch_size"]),
         gradient_accumulation_steps=int(kto_cfg["gradient_accumulation_steps"]),
         learning_rate=float(kto_cfg["learning_rate"]),
-        warmup_ratio=float(kto_cfg["warmup_ratio"]),
+        **_warmup_kwargs(KTOConfig, kto_cfg, len(kto_df)),
         weight_decay=float(kto_cfg["weight_decay"]),
         optim=str(kto_cfg["optim"]),
         beta=float(kto_cfg["beta"]),
@@ -729,7 +892,7 @@ def train_kto(
             save_strategy=str(kto_cfg["save_strategy"]),
         ),
         **_trainer_device_flags(),
-    )
+    )))
     trainer_kwargs = {
         "model": policy_model,
         "ref_model": reference_model,
@@ -739,12 +902,14 @@ def train_kto(
         "train_dataset": dataset,
         "eval_dataset": None,
     }
-    with _force_text_only_trainer_path(config, policy_model, reference_model):
+    with _force_text_only_trainer_path(config, *[m for m in (policy_model, reference_model) if m is not None]):
         trainer = KTOTrainer(**_filtered_kwargs(KTOTrainer, trainer_kwargs))
         train_result = trainer.train()
 
         adapter_dir = ensure_dir(run_dir / "adapter")
         trainer.save_model(str(adapter_dir))
+        # The trainer's frozen "ref" copy of the starting adapter is not needed afterwards.
+        shutil.rmtree(adapter_dir / "ref", ignore_errors=True)
         tokenizer.save_pretrained(str(adapter_dir))
         save_model_metadata(config, run_dir, adapter_dir)
         _save_training_summary(run_dir, dict(train_result.metrics), trainer)

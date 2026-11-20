@@ -16,7 +16,7 @@ import _bootstrap  # noqa: F401
 
 from topic_alignment.config import load_config
 from topic_alignment.data import load_prepared_split
-from topic_alignment.generation import generate_dataframe, generation_metrics
+from topic_alignment.generation import generate_dataframe, generation_metrics, generation_tag
 from topic_alignment.modeling import load_base_model, load_model_with_adapter
 from topic_alignment.stats import mcnemar_exact
 from topic_alignment.utils import resolve_path, set_global_seed, write_json
@@ -59,7 +59,7 @@ def main() -> None:
         max_new_tokens=args.max_new_tokens,
         progress_label=f"generation-{args.mode}",
     )
-    tag = "greedy" if args.mode == "greedy" else f"sample_t{args.temperature:g}_n{args.num_samples}"
+    tag = generation_tag(args.mode, args.temperature, args.num_samples)
     generated.to_csv(run_dir / f"generation_{tag}.csv", index=False)
 
     logprob = pd.read_csv(logprob_path).set_index("example_id").reindex(generated["example_id"])

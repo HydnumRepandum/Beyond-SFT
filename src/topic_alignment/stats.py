@@ -45,6 +45,20 @@ def collect_runs(config: dict[str, Any]) -> pd.DataFrame:
                 "predictions_path": str(predictions_path),
             }
         )
+    baseline_predictions = runs_root / "baseline" / "predictions_test.csv"
+    if baseline_predictions.exists():
+        # The untuned model with the same prompt and log-prob scoring: the zero-shot row.
+        rows.append(
+            {
+                "method": "zero_shot",
+                "preference_strategy": "na",
+                "learning_rate": "na",
+                "seed": 0,
+                "train_size": "0",
+                "data_allocation": "none",
+                "predictions_path": str(baseline_predictions),
+            }
+        )
     return pd.DataFrame(rows)
 
 
@@ -195,7 +209,7 @@ def contrast_table(
     treatments = runs[runs["method"] != reference_method]
     for keys, group in treatments.groupby([*RUN_KEYS, *CELL_KEYS]):
         treatment = dict(zip([*RUN_KEYS, *CELL_KEYS], keys))
-        if treatment["method"] == "sft":
+        if treatment["method"] in {"sft", "zero_shot"}:
             continue
         candidates = reference_runs[
             (reference_runs["train_size"] == treatment["train_size"])

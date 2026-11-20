@@ -22,7 +22,7 @@ from topic_alignment.stats import (
     paired_bootstrap,
     summary_table,
 )
-from topic_alignment.training import stage_overrides
+from topic_alignment.training import _filtered_kwargs, _trainer_manages_peft_reference, _supported_kwargs, _warmup_kwargs, stage_overrides, warmup_step_count
 from topic_alignment.utils import resolve_path, write_json
 
 LABELS = ["A", "B", "C", "D"]
@@ -61,6 +61,73 @@ class ProtocolConfigTests(unittest.TestCase):
         self.assertEqual(resolved["learning_rate"], 2e-5)
         self.assertEqual(stage_overrides(config["dpo"], None, None)["max_steps"], -1)
         self.assertEqual(learning_rate_tag(2e-5), "__lr2e-5")
+
+
+class TrainerArgumentCompatibilityTests(unittest.TestCase):
+    """Transformers 5 removed `warmup_ratio`; the trainers must not depend on it."""
+
+    class _OldArguments:
+        def __init__(self, learning_rate=None, warmup_ratio=0.0, warmup_steps=0):
+            pass
+
+    class _NewArguments:
+        def __init__(self, learning_rate=None, warmup_steps=0):
+            pass
+
+    def test_warmup_falls_back_to_explicit_steps(self) -> None:
+        stage = {
+            "warmup_ratio": 0.05,
+            "num_train_epochs": 3,
+            "per_device_train_batch_size": 4,
+            "gradient_accumulation_steps": 2,
+        }
+        # 1000 rows -> 250 batches -> 125 steps per epoch -> 375 steps -> ceil(18.75) = 19
+        self.assertEqual(warmup_step_count(stage, 1000), 19)
+        self.assertEqual(warmup_step_count({**stage, "max_steps": 125}, 1000), 7)
+        self.assertEqual(_warmup_kwargs(self._OldArguments, stage, 1000), {"warmup_ratio": 0.05})
+        self.assertEqual(_warmup_kwargs(self._NewArguments, stage, 1000), {"warmup_steps": 19})
+
+    def test_trainer_kwargs_survive_signature_hiding_wrappers(self) -> None:
+        class Trainer:
+            def __init__(self, model, args=None, train_dataset=None, processing_class=None):
+                self.model = model
+
+        def wrap(original_init):
+            def patched_init(self, *args, **kwargs):
+                original_init(self, *args, **kwargs)
+
+            return patched_init
+
+        for _ in range(3):  # Unsloth stacks several such wrappers
+            Trainer.__init__ = wrap(Trainer.__init__)
+
+        kwargs = {"model": "m", "args": 1, "tokenizer": "t", "processing_class": "t", "max_seq_length": 9}
+        filtered = _filtered_kwargs(Trainer, kwargs)
+        self.assertEqual(filtered, {"model": "m", "args": 1, "processing_class": "t"})
+        self.assertEqual(Trainer(**filtered).model, "m")
+
+        class Opaque:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        self.assertEqual(_filtered_kwargs(Opaque, kwargs), {"model": "m", "args": 1, "processing_class": "t"})
+
+    def test_detects_trainers_that_manage_the_peft_reference(self) -> None:
+        class LegacyTrainer:
+            pass
+
+        # This test module's own source contains the marker below, so a class defined
+        # here in a module with that marker is detected; a builtin class is not.
+        marker = 'add_adapter("ref"'
+        self.assertIn(marker, open(__file__, encoding="utf-8").read())
+        self.assertTrue(_trainer_manages_peft_reference(LegacyTrainer))
+        self.assertFalse(_trainer_manages_peft_reference(dict))
+
+    def test_unsupported_arguments_are_dropped(self) -> None:
+        kwargs = {"learning_rate": 1e-4, "warmup_steps": 3, "removed_option": True}
+        self.assertEqual(
+            _supported_kwargs(self._NewArguments, kwargs), {"learning_rate": 1e-4, "warmup_steps": 3}
+        )
 
 
 class ResamplingTests(unittest.TestCase):
@@ -226,3 +293,83 @@ class StatisticsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_sft_rejects_packed_dataset():
+    import pytest
+    from types import SimpleNamespace
+
+    from topic_alignment.training import _check_one_sequence_per_example
+
+    _check_one_sequence_per_example(SimpleNamespace(train_dataset=list(range(1000))), 1000, packing=False)
+    with pytest.raises(RuntimeError, match="one training sequence per example"):
+        _check_one_sequence_per_example(SimpleNamespace(train_dataset=list(range(143))), 1000, packing=False)
+    _check_one_sequence_per_example(SimpleNamespace(train_dataset=list(range(143))), 1000, packing=True)
+
+
+def test_logprob_vs_generation_pairs_zero_shot_and_sft_runs():
+    import json as json_module
+
+    from topic_alignment.scoring_comparison import compare_scoring
+
+    config = load_config("configs/llama31_revision.yaml", task_key="ds4_task2")
+    config["project"]["outputs_root"] = "outputs/_test_scoring"
+    root = resolve_path(config["project"]["outputs_root"])
+    labels = ["A", "B", "C"]
+    rng = np.random.default_rng(5)
+    gold = rng.choice(labels, size=150)
+
+    def write(run_dir, logprob_accuracy, generation_accuracy, invalid_share):
+        run_dir.mkdir(parents=True)
+        logprob = np.where(rng.random(150) < logprob_accuracy, gold, "C")
+        pd.DataFrame({"example_id": range(150), "label": gold, "predicted_label": logprob}).to_csv(
+            run_dir / "predictions_test.csv", index=False
+        )
+        generated = np.where(rng.random(150) < generation_accuracy, gold, "C")
+        generated = np.where(rng.random(150) < invalid_share, "__INVALID__", generated)
+        pd.DataFrame(
+            {
+                "example_id": range(150),
+                "label": gold,
+                "predicted_label": generated,
+                "predicted_label_strict": generated,
+                "lenient_labels": [json_module.dumps([value]) for value in generated],
+                "strict_labels": [json_module.dumps([value]) for value in generated],
+            }
+        ).to_csv(run_dir / "generation_greedy.csv", index=False)
+
+    try:
+        write(root / "runs" / "baseline", 0.6, 0.3, 0.4)
+        for seed in [11, 22]:
+            write(root / "runs" / f"seed_{seed}" / "train_1000" / "allocation_shared" / "sft", 0.8, 0.8, 0.0)
+        per_run, pooled = compare_scoring(config, ["greedy"], train_size=1000, n_boot=200)
+        assert sorted(per_run["stage"]) == ["sft", "sft", "zero_shot"]
+        by_stage = pooled.set_index("stage")
+        assert by_stage.loc["SFT", "seed_count"] == 2
+        # Zero-shot generation loses items to unparseable output; log-prob scoring cannot.
+        assert by_stage.loc["zero-shot", "logprob_minus_generation_accuracy_ci_low"] > 0
+        assert by_stage.loc["zero-shot", "invalid_rate_lenient_mean"] > 0.2
+        sft = by_stage.loc["SFT"]
+        assert sft["logprob_minus_generation_accuracy_ci_low"] < 0 < sft["logprob_minus_generation_accuracy_ci_high"]
+        assert "logprob_minus_generation_accuracy_p_holm" in pooled.columns
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_collect_runs_adds_the_zero_shot_row():
+    config = load_config("configs/llama31_revision.yaml", task_key="ds4_task2")
+    config["project"]["outputs_root"] = "outputs/_test_zero_shot"
+    root = resolve_path(config["project"]["outputs_root"])
+    try:
+        baseline = root / "runs" / "baseline"
+        baseline.mkdir(parents=True)
+        pd.DataFrame({"example_id": [1, 2], "label": ["A", "B"], "predicted_label": ["A", "A"]}).to_csv(
+            baseline / "predictions_test.csv", index=False
+        )
+        runs = collect_runs(config)
+        assert list(runs["method"]) == ["zero_shot"]
+        summary = summary_table(config, runs)
+        assert float(summary.loc[0, "accuracy_mean"]) == 0.5
+        assert contrast_table(config, runs, "sft").empty
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
