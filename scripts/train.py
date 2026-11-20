@@ -30,6 +30,7 @@ from topic_alignment.data import (
 from topic_alignment.evaluation import compute_metrics_bundle
 from topic_alignment.inference import score_dataframe, write_prediction_artifacts
 from topic_alignment.modeling import create_stage_run_dir, load_model_with_adapter, save_run_metadata
+from topic_alignment.provenance import ledger_stage, stage_label
 from topic_alignment.preferences import oof_fold_assignments, rejected_label_agreement, select_rejected_labels
 from topic_alignment.prompting import build_kto_rows, build_preference_row, candidate_responses
 from topic_alignment.training import stage_overrides, train_dpo, train_kto, train_sft
@@ -272,18 +273,28 @@ def _oof_score_stage(args: argparse.Namespace, config: dict) -> None:
     for fold_id in sorted(fold_ids.unique()):
         fold_dir = sft_dir / "oof" / f"fold_{fold_id}"
         fold_dir.mkdir(parents=True, exist_ok=True)
+        # A fold finished before an interruption is kept and not trained again.
+        fold_scores_path = fold_dir / "scored_held_out.csv"
+        if fold_scores_path.exists():
+            print(f"[oof] fold {fold_id}: already scored, reusing {fold_scores_path}")
+            scored_frames.append(pd.read_csv(fold_scores_path))
+            continue
         train_part = source_df[fold_ids != fold_id].reset_index(drop=True)
         held_out = source_df[fold_ids == fold_id].reset_index(drop=True)
         adapter_dir = train_sft(config, train_part, fold_dir, seed=args.seed)
         model, tokenizer = load_model_with_adapter(config, adapter_dir, trainable=False)
         scored = score_dataframe(model, tokenizer, held_out, config, progress_label=f"oof-fold-{fold_id}")
         scored["oof_fold"] = int(fold_id)
+        scored.to_csv(fold_scores_path, index=False)
         scored_frames.append(scored)
         del model
-        # Fold adapters are only needed for scoring; drop them to save disk.
-        shutil.rmtree(fold_dir, ignore_errors=True)
+        # Fold adapters are only needed for scoring; drop them (and checkpoints) to save disk.
+        for child in fold_dir.iterdir():
+            if child != fold_scores_path:
+                shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink()
 
     pd.concat(scored_frames, ignore_index=True).to_csv(output_path, index=False)
+    shutil.rmtree(sft_dir / "oof", ignore_errors=True)
 
 
 def _train_sft_continue_stage(args: argparse.Namespace, config: dict) -> None:
@@ -518,7 +529,10 @@ def _run(script_name: str, *script_args: str) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     script_path = repo_root / "scripts" / script_name
     command = [sys.executable, str(script_path), *script_args]
-    subprocess.run(command, check=True)
+    # Start/stop time and GPU energy of each stage, when BEYOND_SFT_STAGE_LEDGER is set.
+    named_args = list(script_args) if script_name == "train.py" else [script_name.removesuffix(".py"), *script_args]
+    with ledger_stage(stage_label(named_args), script_name, list(script_args)):
+        subprocess.run(command, check=True)
 
 
 def _selected_task_args(args: argparse.Namespace) -> list[str]:

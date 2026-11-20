@@ -77,7 +77,12 @@ def _filtered_kwargs(callable_obj, kwargs: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in kwargs.items() if key in accepted}
 
 
-def _strategy_kwargs(args_class, evaluation_strategy: str, save_strategy: str) -> dict[str, Any]:
+def _strategy_kwargs(
+    args_class,
+    evaluation_strategy: str,
+    save_strategy: str,
+    save_steps: int | None = None,
+) -> dict[str, Any]:
     parameters = inspect.signature(args_class.__init__).parameters
     kwargs: dict[str, Any] = {}
     if "evaluation_strategy" in parameters:
@@ -86,9 +91,44 @@ def _strategy_kwargs(args_class, evaluation_strategy: str, save_strategy: str) -
         kwargs["eval_strategy"] = evaluation_strategy
     if "save_strategy" in parameters:
         kwargs["save_strategy"] = save_strategy
+    if save_steps and save_strategy == "steps" and "save_steps" in parameters:
+        kwargs["save_steps"] = int(save_steps)
     if "do_eval" in parameters:
         kwargs["do_eval"] = evaluation_strategy != "no"
     return kwargs
+
+
+def last_checkpoint(trainer_dir: Path) -> str | None:
+    """Newest complete `checkpoint-N` folder in a trainer output dir, to resume an interrupted stage.
+
+    A checkpoint counts as complete once `trainer_state.json` is written (the Trainer writes
+    it last), so a folder cut off by a time limit is never resumed from.
+    """
+    trainer_dir = Path(trainer_dir)
+    if not trainer_dir.is_dir():
+        return None
+    complete = [
+        path
+        for path in trainer_dir.glob("checkpoint-*")
+        if path.is_dir() and path.name.split("-")[-1].isdigit() and (path / "trainer_state.json").exists()
+    ]
+    if not complete:
+        return None
+    newest = max(complete, key=lambda path: int(path.name.split("-")[-1]))
+    print(f"[training] resuming from {newest}")
+    return str(newest)
+
+
+def drop_finished_checkpoints(trainer_dir: Path) -> None:
+    """Delete intermediate checkpoints once a stage has saved its adapter.
+
+    Only when BEYOND_SFT_DROP_CHECKPOINTS=1 (set by the cluster jobs): checkpoints exist to
+    resume a stage cut by a time limit, and keep optimizer states that fill scratch space.
+    """
+    if os.environ.get("BEYOND_SFT_DROP_CHECKPOINTS") != "1":
+        return
+    for path in Path(trainer_dir).glob("checkpoint-*"):
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def warmup_step_count(stage_cfg: dict[str, Any], row_count: int) -> int:
@@ -631,6 +671,7 @@ def train_sft(
             args_class,
             evaluation_strategy=str(sft_cfg["evaluation_strategy"]),
             save_strategy=str(sft_cfg["save_strategy"]),
+            save_steps=sft_cfg.get("save_steps"),
         ),
         **_trainer_device_flags(),
     )))
@@ -653,13 +694,14 @@ def train_sft(
         )
     trainer = SFTTrainer(**_filtered_kwargs(SFTTrainer, trainer_kwargs))
     _check_one_sequence_per_example(trainer, len(train_df), bool(sft_cfg["packing"]))
-    train_result = trainer.train()
+    train_result = trainer.train(resume_from_checkpoint=last_checkpoint(run_dir / "trainer"))
 
     adapter_dir = ensure_dir(run_dir / "adapter")
     trainer.save_model(str(adapter_dir))
     tokenizer.save_pretrained(str(adapter_dir))
     save_model_metadata(config, run_dir, adapter_dir)
     _save_training_summary(run_dir, dict(train_result.metrics), trainer)
+    drop_finished_checkpoints(run_dir / "trainer")
     del trainer
     _cleanup_cuda()
     return adapter_dir
@@ -774,6 +816,7 @@ def train_dpo(
                 DPOConfig,
                 evaluation_strategy=str(dpo_cfg["evaluation_strategy"]),
                 save_strategy=str(dpo_cfg["save_strategy"]),
+                save_steps=dpo_cfg.get("save_steps"),
             ),
             **common_args,
         )))
@@ -784,6 +827,7 @@ def train_dpo(
                 TrainingArguments,
                 evaluation_strategy=str(dpo_cfg["evaluation_strategy"]),
                 save_strategy=str(dpo_cfg["save_strategy"]),
+                save_steps=dpo_cfg.get("save_steps"),
             ),
             **common_args,
         )
@@ -797,7 +841,7 @@ def train_dpo(
 
     with _force_text_only_trainer_path(config, *[m for m in (policy_model, reference_model) if m is not None]):
         trainer = DPOTrainer(**_filtered_kwargs(DPOTrainer, trainer_kwargs))
-        train_result = trainer.train()
+        train_result = trainer.train(resume_from_checkpoint=last_checkpoint(run_dir / "trainer"))
 
         adapter_dir = ensure_dir(run_dir / "adapter")
         trainer.save_model(str(adapter_dir))
@@ -806,6 +850,7 @@ def train_dpo(
         tokenizer.save_pretrained(str(adapter_dir))
         save_model_metadata(config, run_dir, adapter_dir)
         _save_training_summary(run_dir, dict(train_result.metrics), trainer)
+        drop_finished_checkpoints(run_dir / "trainer")
     del trainer
     _cleanup_cuda()
     return adapter_dir
@@ -890,6 +935,7 @@ def train_kto(
             KTOConfig,
             evaluation_strategy=str(kto_cfg["evaluation_strategy"]),
             save_strategy=str(kto_cfg["save_strategy"]),
+            save_steps=kto_cfg.get("save_steps"),
         ),
         **_trainer_device_flags(),
     )))
@@ -904,7 +950,7 @@ def train_kto(
     }
     with _force_text_only_trainer_path(config, *[m for m in (policy_model, reference_model) if m is not None]):
         trainer = KTOTrainer(**_filtered_kwargs(KTOTrainer, trainer_kwargs))
-        train_result = trainer.train()
+        train_result = trainer.train(resume_from_checkpoint=last_checkpoint(run_dir / "trainer"))
 
         adapter_dir = ensure_dir(run_dir / "adapter")
         trainer.save_model(str(adapter_dir))
@@ -913,6 +959,7 @@ def train_kto(
         tokenizer.save_pretrained(str(adapter_dir))
         save_model_metadata(config, run_dir, adapter_dir)
         _save_training_summary(run_dir, dict(train_result.metrics), trainer)
+        drop_finished_checkpoints(run_dir / "trainer")
     del trainer
     _cleanup_cuda()
     return adapter_dir

@@ -1,0 +1,110 @@
+#!/bin/bash
+# Single entry point, run on the login node from the repo root:
+#
+#   bash hpc/curnagl/submit.sh setup            build the GH200 venv + connectivity/GPU checks (once)
+#   bash hpc/curnagl/submit.sh estimate         time / cost / energy estimate for every task
+#   bash hpc/curnagl/submit.sh smoke TASK       every stage on 50 examples, 1 seed (~30-60 min)
+#   bash hpc/curnagl/submit.sh task TASK        the real run: 3 seeds, largest train size
+#   bash hpc/curnagl/submit.sh status           your jobs, and which tasks are done
+#
+# Options for smoke/task: --time HH:MM:SS (default: estimate x 1.5), --force (rerun a DONE
+# task), --allow-dirty (run with uncommitted code changes; the diff hash is still recorded).
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+# shellcheck disable=SC1091
+source hpc/curnagl/config.env
+
+ACTION="${1:-}"; shift || true
+TASK=""; TIME=""; FORCE=0; ALLOW_DIRTY=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --time) TIME="$2"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    -*) echo "unknown option $1"; exit 2 ;;
+    *) TASK="$1"; shift ;;
+  esac
+done
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+login_python() {
+  local py="$PROJECT_ROOT/venv-login-$(uname -m)/bin/python"
+  [[ -x "$py" ]] || die "login venv missing: run  bash hpc/curnagl/login_setup.sh  first"
+  echo "$py"
+}
+[[ "$SLURM_ACCOUNT_NAME" != "CHANGE_ME" ]] || die "set SLURM_ACCOUNT_NAME in hpc/curnagl/config.local.env (copy config.local.env.example)"
+mkdir -p "$LOG_DIR"
+
+case "$ACTION" in
+  setup)
+    sbatch --account="$SLURM_ACCOUNT_NAME" --output="$LOG_DIR/%x-%j.out" hpc/curnagl/setup_env.sbatch
+    echo "Follow with: tail -f $LOG_DIR/beyond-sft-setup-<jobid>.out   (report: $PROJECT_ROOT/setup_report_<jobid>.txt)"
+    ;;
+  estimate)
+    PY="$(login_python)"
+    "$PY" scripts/estimate_cost.py --all-tasks
+    ;;
+  status)
+    squeue -u "$USER" -o "%.10i %.30j %.10T %.12M %.12l %.20R" || true
+    for mode in smoke full; do
+      for prov in "$PROJECT_ROOT/runs_$mode/provenance"/*/; do
+        [[ -d "$prov" ]] || continue
+        task="$(basename "$prov")"
+        state="in progress / stopped"; [[ -f "$prov/DONE" ]] && state="DONE $(cat "$prov/DONE")"
+        stages="$(grep '"event": "end"' "$prov/stage_ledger.jsonl" 2>/dev/null | grep '"level": "stage"' | grep -c '"status": "completed"' || true)"
+        printf '%-6s %-10s %-40s stages finished: %s\n' "$mode" "$task" "$state" "$stages"
+      done
+    done
+    ;;
+  smoke|task)
+    [[ -n "$TASK" ]] || die "give a task: ds4_task2, ds1_task6 or ds3_task6"
+    train_size_for_task "$TASK" >/dev/null || die "unknown task $TASK"
+    MODE=full; [[ "$ACTION" == smoke ]] && MODE=smoke
+    JOB_NAME="bsft-$MODE-$TASK"
+    PROV_DIR="$PROJECT_ROOT/runs_$MODE/provenance/$TASK"
+
+    [[ -x "$VENV_DIR/bin/python" ]] || die "GH200 venv missing: run  bash hpc/curnagl/submit.sh setup  first"
+    ls "$PROJECT_ROOT"/setup_report_*.txt >/dev/null 2>&1 || die "no setup report: run  bash hpc/curnagl/submit.sh setup  first"
+    REPORT="$(ls -t "$PROJECT_ROOT"/setup_report_*.txt | head -1)"
+    if grep -qE '^FAIL +(GPU|Unsloth|unit tests|base model|not aarch64)' "$REPORT"; then
+      grep '^FAIL' "$REPORT"; die "the last setup ($REPORT) has blocking failures"
+    fi
+    grep '^FAIL' "$REPORT" | sed 's/^/note (non-blocking): /' || true
+    if [[ -f "$PROV_DIR/DONE" && $FORCE -eq 0 ]]; then
+      die "$TASK ($MODE) already finished on $(cat "$PROV_DIR/DONE"). Use --force to run it again."
+    fi
+    if squeue -h -u "$USER" -n "$JOB_NAME" -o %i | grep -q .; then
+      die "a job named $JOB_NAME is already queued or running: $(squeue -h -u "$USER" -n "$JOB_NAME" -o '%i %T')"
+    fi
+    if [[ -n "$(git status --porcelain --untracked-files=no)" && $ALLOW_DIRTY -eq 0 ]]; then
+      git status --short --untracked-files=no
+      die "uncommitted code changes: commit them first so the manifest's git commit is the code that ran (or --allow-dirty)"
+    fi
+    if [[ "$MODE" == "full" && ! -f "$PROJECT_ROOT/runs_smoke/provenance/$TASK/DONE" && ! -f "$PROJECT_ROOT/runs_smoke/provenance/ds4_task2/DONE" ]]; then
+      echo "note: no smoke run has finished yet. Recommended first:  bash hpc/curnagl/submit.sh smoke $TASK"
+      read -r -p "Submit the full run anyway? [y/N] " answer; [[ "$answer" == [yY] ]] || exit 0
+    fi
+    if [[ -z "$TIME" ]]; then
+      if [[ "$MODE" == smoke ]]; then TIME="02:00:00"
+      else
+        PY="$(login_python)"
+        CAL=(); [[ -f "$PROJECT_ROOT/runs_full/provenance/ds4_task2/DONE" && "$TASK" != ds4_task2 ]] \
+          && CAL=(--calibrate "$PROJECT_ROOT/runs_full/provenance/ds4_task2")
+        TIME="$("$PY" scripts/estimate_cost.py --task "$TASK" --print-walltime "${CAL[@]}")"
+        "$PY" scripts/estimate_cost.py --task "$TASK" --quiet "${CAL[@]}"
+      fi
+    fi
+    mkdir -p "$PROV_DIR"
+    JOB_ID="$(sbatch --parsable --account="$SLURM_ACCOUNT_NAME" --job-name="$JOB_NAME" --time="$TIME" \
+      --output="$LOG_DIR/%x-%j.out" --export=ALL,TASK_KEY="$TASK",RUN_MODE="$MODE",FORCE="$FORCE" \
+      hpc/curnagl/run_task.sbatch)"
+    printf '%s\tjob=%s\ttask=%s\tmode=%s\ttime=%s\tcommit=%s\tuser=%s\n' "$(date -Is)" "$JOB_ID" "$TASK" "$MODE" "$TIME" \
+      "$(git rev-parse HEAD)" "$USER" >> "$PROV_DIR/submissions.tsv"
+    echo "Submitted $JOB_NAME as job $JOB_ID (walltime $TIME)."
+    echo "  log      : $LOG_DIR/$JOB_NAME-$JOB_ID.out"
+    echo "  records  : $PROV_DIR"
+    echo "  Comet    : project ${COMET_PROJECT_BASE}-${TASK//_/-}$([[ $MODE == smoke ]] && echo -smoke)   (python scripts/comet_status.py --task $TASK)"
+    ;;
+  *)
+    sed -n '2,12p' "$0"; exit 2 ;;
+esac

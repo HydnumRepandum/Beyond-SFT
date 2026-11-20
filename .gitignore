@@ -6,3 +6,6 @@ data/processed/
 outputs/
 results/
 data/processed_*/
+
+# Cluster settings with the account name (hpc/curnagl/config.local.env.example)
+hpc/curnagl/config.local.env

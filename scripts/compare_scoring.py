@@ -24,6 +24,7 @@ import _bootstrap  # noqa: F401
 from topic_alignment.config import load_config
 from topic_alignment.data import prepare_dataset_artifacts
 from topic_alignment.generation import generation_tag
+from topic_alignment.provenance import ledger_stage
 from topic_alignment.scoring_comparison import stage_run_dirs, write_scoring_comparison
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -78,7 +79,8 @@ def main() -> None:
                     command += ["--task", args.task]
                 print("[compare]", " ".join(command), flush=True)
                 # A fresh process per run frees GPU memory between models.
-                subprocess.run(command, check=True)
+                with ledger_stage(f"generation run={record['run']} {tag}", "score_generation.py", command[2:]):
+                    subprocess.run(command, check=True)
 
     print(json.dumps(write_scoring_comparison(config, tags, args.train_size, n_boot=args.n_boot), indent=2))
 

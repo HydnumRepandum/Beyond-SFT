@@ -1,0 +1,165 @@
+"""Cluster tooling: checkpoint resume, provenance records, footprint and cost estimate."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from topic_alignment.config import load_config
+from topic_alignment.provenance import integrate_power_csv, ledger_stage, read_jsonl, stage_label
+from topic_alignment.training import _strategy_kwargs, last_checkpoint
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+
+BOOKKEEPING = {"save_strategy", "save_steps", "save_total_limit"}
+
+
+def test_curnagl_config_runs_the_same_experiment_as_the_revision():
+    for task in ["ds4_task2", "ds1_task6", "ds3_task6"]:
+        revision = load_config("configs/llama31_revision.yaml", task_key=task)
+        cluster = load_config("configs/llama31_curnagl.yaml", task_key=task)
+        for section in ["model", "peft", "format", "difficulty", "inference"]:
+            assert cluster.get(section) == revision.get(section), section
+        for section in ["sft", "dpo", "kto"]:
+            strip = lambda cfg: {k: v for k, v in cfg.items() if k not in BOOKKEEPING}  # noqa: E731
+            assert strip(cluster[section]) == strip(revision[section]), section
+            assert cluster[section]["save_strategy"] == "steps"
+        assert {k: v for k, v in cluster["protocol"].items() if k != "seeds"} == {
+            k: v for k, v in revision["protocol"].items() if k != "seeds"
+        }
+        assert cluster["task"]["subset_seeds"] == [11, 22, 33]
+        assert cluster["tracking"]["enabled"] is True
+
+
+def test_last_checkpoint_takes_the_newest_complete_one(tmp_path):
+    trainer = tmp_path / "trainer"
+    assert last_checkpoint(trainer) is None
+    for step, complete in [(25, True), (50, True), (75, False)]:
+        folder = trainer / f"checkpoint-{step}"
+        folder.mkdir(parents=True)
+        if complete:
+            (folder / "trainer_state.json").write_text("{}")
+    assert last_checkpoint(trainer) == str(trainer / "checkpoint-50")
+
+
+def test_save_steps_only_passed_with_the_steps_strategy():
+    class Args:
+        def __init__(self, eval_strategy=None, save_strategy=None, save_steps=None, do_eval=None):
+            pass
+
+    assert _strategy_kwargs(Args, "no", "steps", 25)["save_steps"] == 25
+    assert "save_steps" not in _strategy_kwargs(Args, "no", "epoch", 25)
+    assert "save_steps" not in _strategy_kwargs(Args, "no", "steps", None)
+
+
+def test_ledger_records_start_and_end_and_failures(tmp_path, monkeypatch):
+    ledger = tmp_path / "ledger.jsonl"
+    with ledger_stage("unused", "x.py", []):  # no env var: nothing written
+        pass
+    assert not ledger.exists()
+
+    monkeypatch.setenv("BEYOND_SFT_STAGE_LEDGER", str(ledger))
+    with ledger_stage("sft seed=11", "train.py", ["sft", "--seed", "11"]):
+        pass
+    with pytest.raises(RuntimeError):
+        with ledger_stage("dpo seed=11", "train.py", ["dpo"]):
+            raise RuntimeError("boom")
+    rows = read_jsonl(ledger)
+    assert [(row["event"], row["stage"]) for row in rows] == [
+        ("start", "sft seed=11"),
+        ("end", "sft seed=11"),
+        ("start", "dpo seed=11"),
+        ("end", "dpo seed=11"),
+    ]
+    assert rows[1]["status"] == "completed" and rows[3]["status"] == "failed"
+    assert rows[1]["duration_s"] >= 0
+
+
+def test_stage_label_names_the_run():
+    args = ["dpo", "--config", "c.yaml", "--seed", "11", "--train-size", "1000", "--learning-rate", "0.0001",
+            "--preference-strategy", "hard_negative", "--start-from", "sft"]
+    assert stage_label(args) == "dpo seed=11 train-size=1000 preference-strategy=hard_negative start-from=sft learning-rate=0.0001"
+
+
+def test_power_log_integration(tmp_path):
+    log = tmp_path / "power.csv"
+    lines = ["# header"] + [f"{t},100,300" for t in range(0, 3601, 5)]
+    lines += [f"{t},100,300" for t in range(10000, 10061, 5)]  # after a gap: not bridged
+    log.write_text("\n".join(lines))
+    result = integrate_power_csv(log)
+    assert result["gpu_energy_kwh"] == pytest.approx(0.1 + 100 * 60 / 3.6e6)
+    assert result["module_energy_kwh"] == pytest.approx(3 * result["gpu_energy_kwh"])
+    assert result["gpu_power_mean_w"] == 100
+
+
+def _manifest(*args, env=None):
+    return subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "run_manifest.py"), *args],
+        cwd=REPO, capture_output=True, text=True, env=env, check=False,
+    )
+
+
+def test_manifest_start_end_and_footprint(tmp_path):
+    task_dir = tmp_path / "ds4_task2"
+    attempt = task_dir / "attempt_1_r0"
+    assert _manifest("start", "--attempt-dir", str(attempt), "--task", "ds4_task2",
+                     "--hash-file", "configs/llama31_curnagl.yaml").returncode == 0
+    start = json.loads((attempt / "manifest_start.json").read_text())
+    assert start["environment"]["git"]["commit"]
+    assert start["environment"]["python"]["key_packages"]["pandas"]
+    assert start["environment"]["files_sha256"]["configs/llama31_curnagl.yaml"]
+    assert "COMET_API_KEY" not in json.dumps(start["environment"]["environment"]).replace("<redacted>", "")
+
+    (attempt / "power.csv").write_text("\n".join(f"{t},200,500" for t in range(0, 721, 5)))
+    assert _manifest("end", "--attempt-dir", str(attempt), "--task-dir", str(task_dir),
+                     "--status", "completed").returncode == 0
+    end = json.loads((attempt / "manifest_end.json").read_text())
+    assert end["status"] == "completed" and end["end_utc"] and end["duration_s"] >= 0
+    assert read_jsonl(task_dir / "attempts.jsonl")[0]["module_energy_kwh_sampled"] == pytest.approx(0.1)
+
+    result = _manifest("footprint", "--task-dir", str(task_dir), "--pue", "1.5", "--carbon-intensity", "200")
+    assert result.returncode == 0, result.stderr
+    report = json.loads((task_dir / "footprint.json").read_text())
+    assert report["totals"]["it_energy_kwh"] == pytest.approx(0.1)
+    assert report["totals"]["co2e_kg"] == pytest.approx(0.1 * 1.5 * 200 / 1000)
+    assert (task_dir / "footprint.md").exists()
+
+
+def test_manifest_step_passes_on_the_exit_code(tmp_path):
+    env = {**os.environ, "BEYOND_SFT_STAGE_LEDGER": str(tmp_path / "ledger.jsonl")}
+    ok = _manifest("step", "--name", "ok", "--", sys.executable, "-c", "pass", env=env)
+    bad = _manifest("step", "--name", "bad", "--", sys.executable, "-c", "raise SystemExit(3)", env=env)
+    assert ok.returncode == 0 and bad.returncode == 3
+    ends = [row for row in read_jsonl(tmp_path / "ledger.jsonl") if row["event"] == "end"]
+    assert [(row["stage"], row["status"], row["level"]) for row in ends] == [("ok", "completed", "step"), ("bad", "failed", "step")]
+
+
+def test_cost_estimate_covers_the_whole_grid_and_calibrates(tmp_path):
+    import estimate_cost
+
+    stages, info = estimate_cost.plan("configs/llama31_curnagl.yaml", "ds4_task2", 1000, 3, 3, 5)
+    kinds = [stage.kind for stage in stages]
+    assert kinds.count("dpo") == 3 * 3 * 4
+    assert kinds.count("kto") == 9 and kinds.count("sft-continue") == 9 and kinds.count("sft") == 3
+    assert info["sft_steps"] == 375 and info["post_steps"] == 125
+    hours = sum(stage.seconds for stage in stages) / 3600
+    assert 5 < hours < 60
+
+    # A ledger where every DPO took twice the predicted time doubles the DPO estimate.
+    predicted, counts = estimate_cost._per_kind(stages)
+    ledger = tmp_path / "stage_ledger.jsonl"
+    mean_dpo = predicted["dpo"] / counts["dpo"]
+    ledger.write_text("\n".join(
+        json.dumps({"event": "end", "level": "stage", "status": "completed",
+                    "stage": "dpo seed=11 preference-strategy=hard_negative", "duration_s": 2 * mean_dpo})
+        for _ in range(4)
+    ))
+    factors = estimate_cost.calibration_factors(tmp_path, predicted, counts)
+    assert factors == {"dpo": pytest.approx(2.0)}
+    assert estimate_cost.walltime(10, 1.5) == "15:00:00"
