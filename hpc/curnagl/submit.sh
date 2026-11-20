@@ -3,7 +3,7 @@
 #
 #   bash hpc/curnagl/submit.sh setup            build the GH200 venv + connectivity/GPU checks (once)
 #   bash hpc/curnagl/submit.sh estimate         time / cost / energy estimate for every task
-#   bash hpc/curnagl/submit.sh smoke TASK       every stage on 50 examples, 1 seed (~30-60 min)
+#   bash hpc/curnagl/submit.sh smoke TASK       zero-shot, SFT, SFT->DPO on 50 examples, 1 seed, 1 LR (~20-40 min)
 #   bash hpc/curnagl/submit.sh task TASK        the real run: 3 seeds, largest train size
 #   bash hpc/curnagl/submit.sh status           your jobs, and which tasks are done
 #

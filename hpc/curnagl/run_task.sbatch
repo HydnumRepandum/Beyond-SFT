@@ -55,9 +55,13 @@ fi
 # ------------------------------------------------------------------ settings per mode
 TRAIN_SIZE="$(train_size_for_task "$TASK")" || exit 1
 RUN_SEEDS="$SEEDS"; RUN_RATES="$LEARNING_RATES"; RUN_SAMPLES="$GENERATION_SAMPLES"
+POST_METHODS="${POST_METHODS:-sft-continue dpo kto}"
 if [[ "$MODE" == "smoke" ]]; then
-  # Every stage of the real run, on the smallest data, one seed, one learning rate.
+  # Smallest data regime (50 examples), one seed, one learning rate: zero-shot, SFT
+  # (with its 5 out-of-fold folds) and SFT->DPO with the four negative strategies, then
+  # the log-prob vs generation check. Set POST_METHODS="sft-continue dpo kto" to add the rest.
   TRAIN_SIZE=50; RUN_SEEDS="${SEEDS%% *}"; RUN_RATES="${LEARNING_RATES##* }"; RUN_SAMPLES=2
+  POST_METHODS="${SMOKE_POST_METHODS:-dpo}"
 fi
 
 # ------------------------------------------------------------------ environment
@@ -159,7 +163,8 @@ finish() {  # status exit_code
 # ------------------------------------------------------------------ the task
 RC=0
 run_step protocol python scripts/train.py protocol --config "$RUNTIME_CONFIG" --task "$TASK" \
-  --seeds $RUN_SEEDS --train-sizes "$TRAIN_SIZE" --learning-rates $RUN_RATES --skip-base-start || RC=$?
+  --seeds $RUN_SEEDS --train-sizes "$TRAIN_SIZE" --learning-rates $RUN_RATES --skip-base-start \
+  --post-methods $POST_METHODS || RC=$?
 if [[ $RC -eq 0 ]]; then
   SAMPLE_ARGS=(); [[ "$RUN_SAMPLES" -gt 0 ]] && SAMPLE_ARGS=(--sample "$RUN_SAMPLES")
   run_step logprob-vs-generation python scripts/compare_scoring.py --config "$RUNTIME_CONFIG" --task "$TASK" \

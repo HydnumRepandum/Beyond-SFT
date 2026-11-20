@@ -163,3 +163,30 @@ def test_cost_estimate_covers_the_whole_grid_and_calibrates(tmp_path):
     factors = estimate_cost.calibration_factors(tmp_path, predicted, counts)
     assert factors == {"dpo": pytest.approx(2.0)}
     assert estimate_cost.walltime(10, 1.5) == "15:00:00"
+
+
+def test_protocol_smoke_runs_only_zero_shot_sft_and_dpo(tmp_path, monkeypatch):
+    import argparse
+
+    import train
+
+    runtime = tmp_path / "runtime.yaml"
+    runtime.write_text(
+        f"extends: {REPO / 'configs' / 'llama31_curnagl.yaml'}\n"
+        f"project:\n  outputs_root: {tmp_path / 'outputs'}\n  results_root: {tmp_path / 'results'}\n"
+        "tracking:\n  enabled: false\n"
+    )
+    config = load_config(str(runtime), task_key="ds4_task2")
+    calls = []
+    monkeypatch.setattr(train, "_run", lambda script, *args: calls.append((script, args[0] if script == "train.py" else None)))
+    args = argparse.Namespace(
+        config=str(runtime), task="ds4_task2", seeds=[11], train_sizes=["50"], learning_rates=[1e-4],
+        skip_base_start=True, post_methods=["dpo"],
+    )
+    train._run_protocol(args, config)
+    commands = [command or script for script, command in calls]
+    assert commands[0] == "score.py"  # zero-shot baseline
+    assert commands[1:5] == ["sft", "tag-hard-cases", "oof-score", "build-preferences"]
+    assert commands.count("dpo") == 4
+    assert "kto" not in commands and "sft-continue" not in commands
+    assert commands[-1] == "stats.py"

@@ -38,6 +38,7 @@ from topic_alignment.utils import resolve_path, set_global_seed, write_json, wri
 
 
 DEFAULT_CONFIG = "configs/llama31.yaml"
+POST_METHODS = ["sft-continue", "dpo", "kto"]
 
 
 def _sft_paths(config: dict, seed: int, train_size: str, allocation: str):
@@ -681,6 +682,7 @@ def _run_protocol(args: argparse.Namespace, config: dict) -> None:
     learning_rates = args.learning_rates or post_learning_rates(config)
     kto_strategy = str(config.get("kto", {}).get("dataset_strategy", "all_wrong"))
     use_oof = oof_config(config)["out_of_fold"]
+    post_methods = set(args.post_methods or POST_METHODS)
 
     for seed in seeds:
         for train_size in train_sizes:
@@ -702,11 +704,11 @@ def _run_protocol(args: argparse.Namespace, config: dict) -> None:
                     tag = learning_rate_tag(learning_rate)
                     lr_args = [] if learning_rate is None else ["--learning-rate", str(learning_rate)]
 
-                    if not _is_done(stage_dir(f"sft_continued_from_sft{tag}")):
+                    if "sft-continue" in post_methods and not _is_done(stage_dir(f"sft_continued_from_sft{tag}")):
                         _run("train.py", "sft-continue", *cell, *lr_args)
 
-                    dpo_runs = [(strategy, "sft") for strategy in config["dpo"]["strategies"]]
-                    if allocation == "shared" and not args.skip_base_start:
+                    dpo_runs = [(strategy, "sft") for strategy in config["dpo"]["strategies"]] if "dpo" in post_methods else []
+                    if "dpo" in post_methods and allocation == "shared" and not args.skip_base_start:
                         dpo_runs.append(("random_wrong", "base"))
                     for strategy, start_from in dpo_runs:
                         if _is_done(stage_dir(f"dpo_{strategy}_from_{start_from}{tag}")):
@@ -716,8 +718,8 @@ def _run_protocol(args: argparse.Namespace, config: dict) -> None:
                             "--preference-strategy", strategy, "--start-from", start_from,
                         )
 
-                    kto_starts = ["sft"]
-                    if allocation == "shared" and not args.skip_base_start:
+                    kto_starts = ["sft"] if "kto" in post_methods else []
+                    if "kto" in post_methods and allocation == "shared" and not args.skip_base_start:
                         kto_starts.append("base")
                     for start_from in kto_starts:
                         if _is_done(stage_dir(f"kto_{kto_strategy}_from_{start_from}{tag}")):
@@ -792,6 +794,13 @@ def build_parser() -> argparse.ArgumentParser:
     protocol_parser.add_argument("--train-sizes", nargs="*", default=None, help="Subset of train sizes to run.")
     protocol_parser.add_argument("--learning-rates", type=float, nargs="*", default=None)
     protocol_parser.add_argument("--skip-base-start", action="store_true", help="Skip DPO/KTO without prior SFT.")
+    protocol_parser.add_argument(
+        "--post-methods",
+        nargs="*",
+        choices=POST_METHODS,
+        default=None,
+        help="Stages after SFT to run (default: all). E.g. --post-methods dpo for a zero-shot/SFT/DPO smoke test.",
+    )
 
     full_parser = subparsers.add_parser("full", description="Run the full configured experiment grid.")
     full_parser.add_argument("--config", default=DEFAULT_CONFIG)

@@ -74,7 +74,7 @@ All steps run on the login node (`ssh <user>@curnagl.dcsr.unil.ch`; off campus y
 ## Running, one task at a time
 
 ```bash
-bash hpc/curnagl/submit.sh smoke ds4_task2   # every stage on 50 examples, 1 seed, 1 LR (≤ 2 h). Check it, then:
+bash hpc/curnagl/submit.sh smoke ds4_task2   # zero-shot, SFT, SFT->DPO on 50 examples, 1 seed, 1 LR (≤ 2 h). Check it, then:
 bash hpc/curnagl/submit.sh task ds4_task2    # the real run (walltime from the estimate)
 bash hpc/curnagl/submit.sh task ds1_task6    # after ds4_task2 is done (estimate now calibrated)
 bash hpc/curnagl/submit.sh task ds3_task6
