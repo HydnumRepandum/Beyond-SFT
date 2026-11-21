@@ -10,7 +10,7 @@ Three kinds of records are written for each task on the cluster:
   times and the GPU energy used by that stage alone, appended by `scripts/train.py`.
 * `power_*.csv`: GPU (and, on Grace Hopper, whole-module) power sampled every few seconds.
 
-`scripts/run_manifest.py footprint` turns these into time, energy and CO2e per task and stage.
+`scripts/run_manifest.py footprint` turns these into time and IT energy per task and stage.
 Everything here is best effort: a missing tool (nvidia-smi, NVML, git, Slurm) is recorded as
 missing and never stops a run.
 """

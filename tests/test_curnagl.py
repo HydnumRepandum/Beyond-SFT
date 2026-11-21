@@ -123,11 +123,12 @@ def test_manifest_start_end_and_footprint(tmp_path):
     assert end["status"] == "completed" and end["end_utc"] and end["duration_s"] >= 0
     assert read_jsonl(task_dir / "attempts.jsonl")[0]["module_energy_kwh_sampled"] == pytest.approx(0.1)
 
-    result = _manifest("footprint", "--task-dir", str(task_dir), "--pue", "1.5", "--carbon-intensity", "200")
+    result = _manifest("footprint", "--task-dir", str(task_dir))
     assert result.returncode == 0, result.stderr
     report = json.loads((task_dir / "footprint.json").read_text())
     assert report["totals"]["it_energy_kwh"] == pytest.approx(0.1)
-    assert report["totals"]["co2e_kg"] == pytest.approx(0.1 * 1.5 * 200 / 1000)
+    assert "co2e_kg" not in report["totals"] and "facility_energy_kwh" not in report["totals"]
+    assert "pue" not in report["assumptions"]
     assert (task_dir / "footprint.md").exists()
 
 

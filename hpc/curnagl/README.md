@@ -132,20 +132,20 @@ Everything is in `runs_full/provenance/<task>/`.
 | `attempt_<job>_r<n>/pip_freeze.txt`, `nvidia_smi_q.txt`, `sacct.txt`, `job.log` | exact environment, GPU state, Slurm accounting, full log |
 | `stage_ledger.jsonl` | one start line and one end line per stage, with time, duration and GPU energy of that stage |
 | `attempts.jsonl` | one line per attempt |
-| `footprint.md` / `footprint.json` | totals across attempts (hours, GPU-h, kWh, kg CO2e, CHF) and a per-stage table |
+| `footprint.md` / `footprint.json` | totals across attempts (hours, GPU-h, IT kWh, CHF) and a per-stage table |
 | `submissions.tsv` | when each job was submitted, with which walltime and commit |
 
-To recompute the footprint with values you can cite (data-centre PUE from DCSR, grid carbon intensity for the run period, actual GH200 rate):
+To recompute the totals with the actual GH200 rate:
 
 ```bash
 python scripts/run_manifest.py footprint --task-dir /scratch/$USER/beyond_sft/runs_full/provenance/ds4_task2 \
-  --pue 1.2 --carbon-intensity 45 --gpu-rate 0.30
+  --gpu-rate 0.30
 ```
 
 How energy is computed:
 * When the GH200 module power was sampled, it is used as the IT energy (it covers the whole superchip).
 * Otherwise, the footprint uses NVML GPU energy plus an estimate for the allocated CPUs (3.5 W/core) and memory (0.375 W/GB).
-* The PUE (1.3) and carbon intensity (100 g/kWh) defaults are placeholders, and every report lists them under "Assumptions".
+* The report gives **IT energy only**. No PUE or carbon intensity is applied: multiply by the values you choose to get facility energy and CO2e.
 
 ## Differences from the Colab runs
 

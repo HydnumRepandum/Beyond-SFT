@@ -245,8 +245,6 @@ def main() -> None:
     parser.add_argument("--gpu-rate", type=float, default=0.30, help="CHF per GPU-hour (illustrative DCSR rate).")
     parser.add_argument("--cpu-rate", type=float, default=0.005, help="CHF per CPU-hour.")
     parser.add_argument("--memory-rate", type=float, default=0.0003, help="CHF per GB-hour above 4 GB per CPU.")
-    parser.add_argument("--pue", type=float, default=1.3)
-    parser.add_argument("--carbon-intensity", type=float, default=100.0, help="gCO2e per kWh.")
     parser.add_argument("--margin", type=float, default=1.5, help="Walltime = estimate x margin.")
     parser.add_argument("--print-walltime", action="store_true", help="Print only the recommended --time.")
     parser.add_argument("--quiet", action="store_true", help="Totals only, no per-stage table.")
@@ -296,8 +294,7 @@ def main() -> None:
         print(f"Cost          : {hours * rate_per_hour:.2f} CHF (range {low * rate_per_hour:.2f}-{high * rate_per_hour:.2f}) "
               f"at {rate_per_hour:.3f} CHF/h = 1 GPU x {args.gpu_rate} + {args.cpus} CPU x {args.cpu_rate} "
               f"+ {max(0.0, args.mem_gb - 4 * args.cpus):g} GB extra memory x {args.memory_rate}")
-        print(f"Energy        : {energy:.1f} kWh IT ({MODULE_POWER_KW} kW module assumed), "
-              f"{energy * args.pue:.1f} kWh with PUE {args.pue}, {energy * args.pue * args.carbon_intensity / 1000:.2f} kg CO2e at {args.carbon_intensity:g} g/kWh")
+        print(f"Energy        : {energy:.1f} kWh IT ({MODULE_POWER_KW} kW module assumed; no PUE or carbon intensity applied)")
         print(f"Walltime to request: --time={walltime(hours, args.margin)} (estimate x {args.margin}; a job that runs out is requeued and resumes)")
     if len(tasks) > 1 and not args.print_walltime:
         print(f"\nAll tasks: {grand_hours:.1f} h, {grand_hours * rate_per_hour:.2f} CHF (rates are illustrative; check the DCSR billing page).")

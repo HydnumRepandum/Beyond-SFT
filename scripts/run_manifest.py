@@ -3,12 +3,13 @@
     python scripts/run_manifest.py start --attempt-dir DIR --task ds4_task2
     python scripts/run_manifest.py step  --name protocol -- python scripts/train.py protocol ...
     python scripts/run_manifest.py end   --attempt-dir DIR --status completed --exit-code 0
-    python scripts/run_manifest.py footprint --task-dir DIR [--pue 1.3 --carbon-intensity 100]
+    python scripts/run_manifest.py footprint --task-dir DIR
 
 `start`/`end` write manifest_start.json / manifest_end.json in the attempt folder and append
 one line per attempt to <task-dir>/attempts.jsonl. `step` runs a command and records it in the
 stage ledger (level "step"). `footprint` sums all attempts of a task into footprint.json and
-footprint.md (time, GPU-hours, energy, CO2e, cost), with a per-stage breakdown.
+footprint.md (time, GPU-hours, IT energy, cost), with a per-stage breakdown. It reports IT
+energy only: data-centre PUE and grid carbon intensity are left to the reader to apply.
 """
 
 from __future__ import annotations
@@ -41,10 +42,8 @@ from topic_alignment.provenance import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Defaults for the footprint. They are assumptions, printed with every report: replace them
-# with values you can cite (data-centre PUE from DCSR, grid carbon intensity for the period).
-DEFAULT_PUE = 1.3
-DEFAULT_CARBON_INTENSITY = 100.0  # gCO2e per kWh
+# Defaults for the footprint. They are assumptions, printed with every report. No PUE or
+# carbon intensity is applied: the report gives IT energy only.
 DEFAULT_CPU_WATTS_PER_CORE = 3.5  # Grace CPU: about 250 W over 72 cores
 DEFAULT_MEMORY_WATTS_PER_GB = 0.375  # Green Algorithms default
 # Illustrative DCSR rates from the wiki page "Understanding your cluster usage costs".
@@ -306,7 +305,6 @@ def cmd_footprint(args: argparse.Namespace) -> None:
         memory_gb = float(row.get("memory_mb") or 0) / 1024
         gpus = float(row.get("gpus") or 0)
         it_kwh, method = _energy_kwh(row, hours, args)
-        facility_kwh = it_kwh * args.pue
         cost = hours * (gpus * args.gpu_rate + cpus * args.cpu_rate + max(0.0, memory_gb - 4 * cpus) * args.memory_rate)
         attempt_table.append(
             {
@@ -318,7 +316,6 @@ def cmd_footprint(args: argparse.Namespace) -> None:
                 "hours": round(hours, 3),
                 "it_energy_kwh": round(it_kwh, 4),
                 "energy_method": method,
-                "co2e_kg": round(facility_kwh * args.carbon_intensity / 1000, 4),
                 "cost_chf": round(cost, 3),
             }
         )
@@ -326,8 +323,6 @@ def cmd_footprint(args: argparse.Namespace) -> None:
         total["gpu_hours"] += hours * gpus
         total["cpu_hours"] += hours * cpus
         total["it_energy_kwh"] += it_kwh
-        total["facility_energy_kwh"] += facility_kwh
-        total["co2e_kg"] += facility_kwh * args.carbon_intensity / 1000
         total["cost_chf"] += cost
 
     # Per stage: GPU energy and time from the ledger, completed stages only.
@@ -347,14 +342,12 @@ def cmd_footprint(args: argparse.Namespace) -> None:
         )
 
     assumptions = {
-        "pue": args.pue,
-        "carbon_intensity_g_per_kwh": args.carbon_intensity,
         "cpu_watts_per_core": args.cpu_watts_per_core,
         "memory_watts_per_gb": args.memory_watts_per_gb,
         "gpu_rate_chf_per_hour": args.gpu_rate,
         "cpu_rate_chf_per_hour": args.cpu_rate,
         "memory_rate_chf_per_gb_hour": args.memory_rate,
-        "note": "PUE, carbon intensity and rates are assumptions unless you replaced them with cited values.",
+        "note": "IT energy only (no PUE, no carbon intensity applied). CPU/memory watts and rates are assumptions unless replaced with cited values.",
     }
     report = {
         "task_dir": str(task_dir),
@@ -373,11 +366,11 @@ def cmd_footprint(args: argparse.Namespace) -> None:
         "",
         "## Attempts (one per Slurm start; a requeue is a new attempt)",
         "",
-        "| job | restart | status | start (UTC) | end (UTC) | h | IT kWh | method | kg CO2e | CHF |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| job | restart | status | start (UTC) | end (UTC) | h | IT kWh | method | CHF |",
+        "|---|---|---|---|---|---|---|---|---|",
         *[
             f"| {row['slurm_job_id']} | {row['restart_count']} | {row['status']} | {row['start_utc']} | {row['end_utc']} | "
-            f"{row['hours']} | {row['it_energy_kwh']} | {row['energy_method']} | {row['co2e_kg']} | {row['cost_chf']} |"
+            f"{row['hours']} | {row['it_energy_kwh']} | {row['energy_method']} | {row['cost_chf']} |"
             for row in attempt_table
         ],
         "",
@@ -398,8 +391,6 @@ def cmd_footprint(args: argparse.Namespace) -> None:
 
 
 def _add_footprint_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--pue", type=float, default=DEFAULT_PUE)
-    parser.add_argument("--carbon-intensity", type=float, default=DEFAULT_CARBON_INTENSITY, help="gCO2e per kWh")
     parser.add_argument("--cpu-watts-per-core", type=float, default=DEFAULT_CPU_WATTS_PER_CORE)
     parser.add_argument("--memory-watts-per-gb", type=float, default=DEFAULT_MEMORY_WATTS_PER_GB)
     parser.add_argument("--gpu-rate", type=float, default=DEFAULT_GPU_RATE, help="CHF per GPU-hour")
