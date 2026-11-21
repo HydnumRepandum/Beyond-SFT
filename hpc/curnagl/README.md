@@ -6,7 +6,7 @@ Runs the revision protocol on the UNIL Curnagl cluster: one Slurm job per task, 
 
 | | |
 |---|---|
-| Partition | `gpu-gh`, request with `--gres=gpu:1` (2 nodes) |
+| Partition | `gpu-gh`, request with `--gres=gpu:1`. The wiki says 2 nodes, but in November 2026 the partition has **one** (`dnagh001`): while a task runs, nobody else gets the GH200. Check `squeue -p gpu-gh` before submitting. |
 | Node | 1× GH200 96 GB HBM3, 72-core Neoverse-V2 (**aarch64**), 480 GB LPDDR5X |
 | Login node | x86, so the Python environment must be **built on a GH200 node** (`submit.sh setup`) |
 | Walltime | jobs are limited to 3 days; we request ≤ 48 h and requeue if needed |

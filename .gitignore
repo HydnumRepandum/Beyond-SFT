@@ -9,3 +9,7 @@ data/processed_*/
 
 # Cluster settings with the account name (hpc/curnagl/config.local.env.example)
 hpc/curnagl/config.local.env
+
+# Generated on the cluster by `pip install -e .` and Unsloth; not code
+*.egg-info/
+unsloth_compiled_cache/
