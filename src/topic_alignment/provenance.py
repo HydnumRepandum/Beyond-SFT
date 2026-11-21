@@ -328,7 +328,7 @@ def stage_label(script_args: list[str]) -> str:
 def ledger_stage(name: str, script: str, script_args: list[str], level: str = "stage") -> Iterator[None]:
     """Record start, stop, duration and GPU energy of one stage in the ledger.
 
-    Does nothing unless BEYOND_SFT_STAGE_LEDGER points to a file, so local and Colab runs are
+    Does nothing unless BEYOND_SFT_STAGE_LEDGER points to a file, so runs outside the cluster job are
     unchanged. A `start` line is written first, so a stage killed by a time limit still shows
     when it began.
     """

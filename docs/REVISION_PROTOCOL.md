@@ -1,15 +1,16 @@
 # Revision protocol
 
-The configs `configs/llama31_revision.yaml` and `configs/gemma3_revision.yaml` extend the
-original configs and write to separate `outputs/revision`, `results/revision` and
-`data/processed_revision` folders. The original configs and commands behave as before.
+`configs/llama31_revision.yaml` extends `configs/llama31.yaml` and writes to separate
+`outputs/revision`, `results/revision` and `data/processed_revision` folders. The cluster
+runs use `configs/llama31_curnagl.yaml`, which extends the revision config (see
+`hpc/curnagl/README.md`).
 
 ## What changes
 
 | Setting | Submitted manuscript | Revision protocol |
 |---|---|---|
 | Training seeds | 1 (3 identical inference passes) | 5 |
-| Training subset | one fixed CSV per size | stratified draw per seed from the largest provided file |
+| Training subset | one fixed CSV per size | the same provided CSV per size, for every seed |
 | Post-SFT budget | epochs (KTO gets K times more steps) | same optimizer steps and batch size for every stage |
 | Control arm | none | `sft_sft`: SFT continued with the same rows, steps and learning rate as SFT->DPO |
 | Post-SFT learning rate | 5e-6 | grid 5e-6, 2e-5, 1e-4, all reported |
@@ -21,7 +22,7 @@ Notes:
 - The budget is matched on optimizer steps and rows per step. One DPO row is a pair
   (two completions), so DPO still does two forward passes per row.
 - DPO/KTO from the base model get the SFT stage's steps and batch size.
-- The largest train size is the whole pool, so its seeds differ only in training randomness.
+- Every seed trains on the same provided file, so seeds differ only in training randomness.
 - `hard_negative_oof` trains K extra SFT models per cell (K = 5, fewer if a class is rarer).
 - `summary.json` in each `preferences` folder reports how often each strategy picks the
   same rejected label as `hard_negative`.

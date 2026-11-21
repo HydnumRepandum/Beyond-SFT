@@ -55,7 +55,7 @@ All steps run on the login node (`ssh <user>@curnagl.dcsr.unil.ch`; off campus y
      * Answer "n" to "Use web browser to automatically authenticate?".
      * Run the `rclone authorize "drive" ...` line it gives you on your laptop.
      * Paste the token back.
-   * Everything goes to **one fixed Drive folder**, `beyond_sft_alignment/curnagl_gh200/`. It is separate from the Colab `revision_v2` folder.
+   * Everything goes to **one fixed Drive folder**, `beyond_sft_alignment/curnagl_gh200/`. It is separate from the earlier Colab `revision_v2` folder.
 
 4. **Build and check the GH200 environment:**
    * Run `bash hpc/curnagl/submit.sh setup`. It takes about 30–60 minutes on a GH200 node.

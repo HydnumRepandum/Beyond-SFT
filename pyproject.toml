@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "topic-alignment-pipeline"
 version = "0.1.0"
-description = "Colab-friendly pipeline for 4-class political superframe classification with PEFT, SFT, DPO, and KTO."
+description = "SFT, DPO and KTO for political text annotation with Llama 3.1 8B, run on the Curnagl GH200 cluster."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [

@@ -4,7 +4,7 @@
 
 
 - three supported task keys: `ds3_task6`, `ds1_task6`, and `ds4_task2`
-- two configured base model families: Llama 3.1 8B Instruct and Gemma 3 12B
+- one base model: Llama 3.1 8B Instruct (4-bit)
 - one active prompt source per run, selected by `format.prompt_source`
 - one test protocol
 - one PEFT setup
@@ -96,7 +96,7 @@ Tracking configuration:
 - `tracking.start_online = true`
 - `tracking.log_assets = true`
 
-In Colab, the API key is provided through the `COMET_API_KEY` secret and exposed as an environment variable before training subprocesses start. If `COMET_API_KEY` is absent, the code disables external trainer reporting and runs only with local file artifacts.
+On the cluster, the API key is read from `~/.beyond_sft_secrets` and exported as `COMET_API_KEY` before training subprocesses start. If `COMET_API_KEY` is absent, the code disables external trainer reporting and runs only with local file artifacts.
 
 The Comet integration is attached through Hugging Face trainer callbacks for:
 
@@ -377,9 +377,9 @@ For each completed run, the pipeline writes:
 
 ## Practical note on runtime
 
-The pipeline is optimized for Colab-style GPU use:
+The pipeline runs on one GH200 GPU per task (Curnagl, `hpc/curnagl/`):
 
 - Unsloth 4-bit loading is used for the base model
 - adapters are trained instead of full-model fine-tuning
-- the full grid can still require multiple Colab sessions
-- the notebook resume logic skips already completed artifact-producing stages when rerun
+- a task can need more than one Slurm job; a requeued job resumes from the trainer checkpoints
+- rerunning skips every stage whose outputs already exist

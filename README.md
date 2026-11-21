@@ -8,19 +8,23 @@
 [![Unsloth](https://img.shields.io/badge/Backend-Unsloth%20%2F%20TRL-orange.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-purple.svg)](#)
 
-This repository provides a complete pipeline designed to systematically evaluate and compare **Supervised Fine-Tuning (SFT)** against **Preference Alignment (PA)** methods—specifically **Direct Preference Optimization (DPO)** and **Kahneman–Tversky Optimization (KTO)**—for complex, low-data political text classification tasks. 
+This repository holds the code for the revision runs of the paper: **Supervised Fine-Tuning (SFT)** compared with **Preference Alignment (PA)**, namely **Direct Preference Optimization (DPO)** and **Kahneman–Tversky Optimization (KTO)**, on low-data political text classification tasks with Llama 3.1 8B. The runs execute on the UNIL Curnagl cluster (one GH200 GPU per task). The code of the submitted manuscript is in the original `Beyond-SFT` repository.
 
-## Quickstart & Pipeline Invocations
+## Quickstart
 
-Run notebooks '/main_colab_train+infer_three_seeds.ipynb notebooks'
+Everything runs on Curnagl, one Slurm job per task. Setup, cost estimate, checkpoints and provenance records are described in [hpc/curnagl/README.md](hpc/curnagl/README.md).
+
+```bash
+bash hpc/curnagl/submit.sh setup             # build and check the GH200 environment (once)
+bash hpc/curnagl/submit.sh smoke ds4_task2   # 50 examples, 1 seed: check everything runs
+bash hpc/curnagl/submit.sh task ds4_task2    # full protocol for one task
+```
+
+The protocol itself (seeds, budget matching, learning-rate grid, negative strategies, statistics) is described in [docs/REVISION_PROTOCOL.md](docs/REVISION_PROTOCOL.md).
 
 ## ABSTRACT
 
 The complexity and inherent ambiguity of political text annotation tasks present a persistent challenge in social science research, particularly in low-data regimes where expert labels are scarce. While Supervised Fine-Tuning (SFT) is the prevailing post-training paradigm for Large Language Models (LLMs), the efficacy of Preference Alignment (PA) methods remains largely unexplored in this domain. This study addresses the question of whether PA strategies, such as Direct Preference Optimization (DPO) and Kahneman–Tversky Optimization (KTO), enhance classification performance over SFT alone in political text classification. Reusing a prior experimental design across three low-data political annotation tasks, we systematically compare SFT against standalone and sequential PA configurations using the Llama 3.1:8B and Gemma 3:12B models, employing a candidate-label log-probabilities method. Our findings show that applying a PA method after SFT can improve performance in some data regimes. SFT followed by DPO with model-based hard negatives was the most frequent top configuration and outperformed SFT alone in about half of the settings. Without prior SFT, DPO remained close to zero-shot performance, while KTO improved with more data but still trailed SFT in most settings. This research provides practical guidelines and epistemological reflexivity for implementing PA in social science workflows, underscores the enhanced performance of smaller, fine-tuned models over proprietary baselines, and reinforces the conclusion that researchers must deliberately select a post-training strategy tailored to the specific conceptual and data constraints of their annotation task.
-
-> [!WARNING]
-> **Colab / Jupyter PyArrow Precaution:**  
-> When running the interactive training notebooks on Google Colab a crash will occur during the PyArrow data tokenization stage. This is a known issue. If the runtime terminates or crashes, simply **restart the Python runtime/kernel** and proceed; your progress is saved on disk.
 
 ---
 
@@ -62,7 +66,7 @@ The workflow executes in a modular, highly reproducible sequence:
 
 ## 📊 Supported Tasks & Data Registry
 
-The pipeline supports three low-performance, high-ambiguity annotation tasks derived from the computational social science study of Alizadeh et al. (2025). The settings are loaded dynamically using the registries configured in the canonical study files `configs/llama31.yaml` and `configs/gemma3.yaml`.
+The pipeline supports three low-performance, high-ambiguity annotation tasks derived from the computational social science study of Alizadeh et al. (2025). The settings are loaded from the task registry in `configs/llama31.yaml`. Each task has one provided training file per size in `data/raw_or_samples/`, used as is by every seed.
 
 | Task ID | Dataset Source | Target Concept | Admissible Classes | Eval Size | Training Regimes |
 | :--- | :--- | :--- | :--- | :---: | :---: |
@@ -75,9 +79,11 @@ The pipeline supports three low-performance, high-ambiguity annotation tasks der
 ## 🧪 Alignment Strategies & Data Allocation
 
 ### 1. DPO Preference Construction Strategies
-Unlike generative DPO, this repository frames preference alignment strictly over **closed-label choices** using two rejected-label sampling strategies:
-*   **`random_wrong`**: Samples the dispreferred/rejected response uniformly at random from the set of incorrect labels.
-*   **`hard_negative`**: Uses the SFT pilot adapter to score all incorrect label completions. The highest-scoring wrong completion is chosen as the rejected response, forcing the DPO loss to focus on the model's most competitive/plausible errors.
+Preference alignment is framed over **closed-label choices**: the chosen answer is the gold label and the rejected answer is a wrong label. Four strategies pick the rejected label:
+*   **`random_wrong`**: one wrong label drawn uniformly at random.
+*   **`hard_negative`**: the wrong label that the SFT adapter, trained on this example, scores highest.
+*   **`hard_negative_oof`**: the same, but scored by an SFT model that never saw the example (5-fold out-of-fold).
+*   **`all_wrong`**: every wrong label, giving K−1 pairs per example.
 
 ### 2. KTO Dataset Construction
 KTO evaluates binary desirability rather than pairwise comparisons. The pipeline structures KTO as an all-label dataset:
@@ -94,39 +100,29 @@ The pipeline supports two allocation regimes:
 ## 📁 Repository Structure
 
 ```directory
-DPO-main/
+Beyond-SFT-revision/
 ├── configs/
-│   ├── llama31.yaml              # Hyperparameters & settings for Llama 3.1 8B Instruct
-│   └── gemma3.yaml               # Hyperparameters & settings for Gemma 3 12B IT
-├── data/
-│   └── raw_or_samples/           # Source CSVs & local registries partitioned by task ID
-├── Results_data_figures/         # Aggregated experimental outputs, figures, and baselines
-│   ├── Code_for__figures.ipynb   # Jupyter notebook for generating all paper figures & tables
-│   ├── Result value accuracy Alizadeh et al.xlsx # Excel baseline values
-│   └── merged_tasks_*.png        # Rendered paper figures
+│   ├── llama31.yaml              # Base settings and task registry for Llama 3.1 8B Instruct
+│   ├── llama31_revision.yaml     # Revision protocol (extends llama31.yaml)
+│   └── llama31_curnagl.yaml      # Cluster runs: 3 seeds, step checkpoints (extends the revision config)
+├── data/raw_or_samples/          # Provided train files per size and eval files, per task
+├── docs/                         # Revision protocol, methodological decisions, hard-case tagging
+├── hpc/curnagl/                  # Slurm jobs, setup, submission, Drive sync, cluster README
 ├── scripts/
-│   ├── prepare_data.py           # Preprocessing and train-subset generation
-│   ├── score.py                  # Pretrained baseline evaluation script
-│   ├── train.py                  # CLI orchestrator for SFT, DPO, KTO, and full pipelines
-│   └── aggregate.py              # Aggregation & plot rendering script
-├── src/
-│   └── topic_alignment/          # Core python package modules
-│       ├── config.py             # Config schema loading & parameter overrides
-│       ├── data.py               # Allocation and processing functions
-│       ├── evaluation.py         # Macro-F1 and Accuracy calculators
-│       ├── inference.py          # Logprob calculation & prediction writers
-│       ├── modeling.py           # PEFT and adapter loaders (via Unsloth)
-│       ├── prompting.py          # Prompt schemas & KTO/DPO row formatters
-│       ├── reporting.py          # Report builders and matplotlib visualizers
-│       └── training.py           # TRL train wrappers (SFTTrainer, DPOTrainer, KTOTrainer)
-├── notebooks/
-│   └── main_colab_train+infer_three_seeds.ipynb  # Interactive orchestration notebook
-├── dataset_task_mappings.csv     # Central dataset registry metadata
-├── pyproject.toml                # Package structure definitions
-└── requirements.txt              # Pipeline dependencies
+│   ├── train.py                  # CLI: prepare, SFT, DPO, KTO, OOF scoring, and the full protocol
+│   ├── score.py                  # Zero-shot baseline with candidate log-probability scoring
+│   ├── score_generation.py       # Free generation scoring (greedy and sampled)
+│   ├── compare_scoring.py        # Log-prob vs generation comparison
+│   ├── stats.py                  # Paired bootstrap contrasts and summary tables
+│   ├── estimate_cost.py          # GPU-hours and cost estimate per task
+│   ├── run_manifest.py           # Environment, start/stop and energy records per job
+│   └── comet_status.py           # Check runs in Comet
+├── src/topic_alignment/          # Package: data, prompting, training, inference, stats, provenance
+├── tests/                        # Unit tests (run by the setup job on the cluster)
+├── dataset_task_mappings.csv     # Dataset registry metadata
+├── pyproject.toml
+└── requirements.txt
 ```
-
----
 
 ---
 

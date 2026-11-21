@@ -30,7 +30,7 @@ LABELS = ["A", "B", "C", "D"]
 
 class ProtocolConfigTests(unittest.TestCase):
     def test_revision_config_extends_base_and_keeps_outputs_separate(self) -> None:
-        for name in ["llama31", "gemma3"]:
+        for name in ["llama31"]:
             base = load_config(f"configs/{name}.yaml")
             revision = load_config(f"configs/{name}_revision.yaml")
             self.assertEqual(revision["model"], base["model"])

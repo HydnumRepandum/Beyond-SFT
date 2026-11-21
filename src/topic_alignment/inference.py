@@ -11,7 +11,7 @@ from .modeling import model_device, prepare_for_inference
 from .prompting import candidate_responses
 
 # Keep Torch behind modeling so modeling's Unsloth import happens before
-# transformer/PEFT-related imports in notebook inference sessions.
+# transformer/PEFT-related imports.
 import torch
 import torch.nn.functional as F
 

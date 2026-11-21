@@ -20,14 +20,14 @@ from topic_alignment.utils import resolve_path
 
 class ConfigDataTests(unittest.TestCase):
     def test_canonical_configs_use_raw_or_sample_inputs(self) -> None:
-        for config_path in ["configs/llama31.yaml", "configs/gemma3.yaml"]:
+        for config_path in ["configs/llama31.yaml"]:
             with self.subTest(config_path=config_path):
                 config = load_config(config_path)
                 self.assertTrue(str(config["task"]["samples_dir"]).startswith("data/raw_or_samples"))
                 self.assertTrue(resolve_path(config["task"]["samples_dir"]).exists())
 
     def test_canonical_configs_do_not_use_test_split_for_trainer_eval(self) -> None:
-        for config_path in ["configs/llama31.yaml", "configs/gemma3.yaml"]:
+        for config_path in ["configs/llama31.yaml"]:
             with self.subTest(config_path=config_path):
                 config = load_config(config_path)
                 self.assertEqual(str(config["sft"]["evaluation_strategy"]), "no")
@@ -49,7 +49,7 @@ class ConfigDataTests(unittest.TestCase):
             "ds1_task6": 3.0,
             "ds4_task2": 2.0,
         }
-        for config_path in ["configs/llama31.yaml", "configs/gemma3.yaml"]:
+        for config_path in ["configs/llama31.yaml"]:
             for task_key, expected_weight in expected_weights.items():
                 with self.subTest(config_path=config_path, task_key=task_key):
                     config = load_config(config_path, task_key=task_key)

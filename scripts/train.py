@@ -668,7 +668,7 @@ def _run_protocol(args: argparse.Namespace, config: dict) -> None:
     """Revision grid: seeds x train sizes x learning rates, with the continued-SFT control.
 
     Every stage is skipped when its test predictions already exist, so the command can
-    be re-run across several Colab sessions.
+    be re-run after an interruption (time limit, requeue).
     """
     manifest = prepare_dataset_artifacts(config)
     task_args = _selected_task_args(args)

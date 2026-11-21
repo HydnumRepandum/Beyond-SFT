@@ -730,14 +730,14 @@ def train_dpo(
         if "mergekit" in error_text or "llm_blender" in error_text or "llm-blender" in error_text or "weave" in error_text:
             raise RuntimeError(
                 "TRL's DPOTrainer is still trying to import optional integrations before the local "
-                "compatibility stubs are applied. Make sure Colab is running the latest "
+                "compatibility stubs are applied. Make sure you are running the latest "
                 "`src/topic_alignment/training.py`, then rerun only the DPO commands."
             ) from exc
         if "TRANSFORMERS_CACHE" in error_text:
             raise RuntimeError(
                 "TRL's DPOTrainer is importing llm_blender, which expects the legacy "
                 "`transformers.utils.hub.TRANSFORMERS_CACHE` symbol. This repo now patches that "
-                "compatibility path automatically, so make sure Colab is running the latest copy of "
+                "compatibility path automatically, so make sure you are running the latest copy of "
                 "`src/topic_alignment/training.py`, then rerun only the DPO commands."
             ) from exc
         raise
@@ -878,7 +878,7 @@ def train_kto(
         if "mergekit" in error_text or "llm_blender" in error_text or "llm-blender" in error_text or "weave" in error_text:
             raise RuntimeError(
                 "TRL's KTOTrainer is still trying to import optional integrations before the local "
-                "compatibility stubs are applied. Make sure Colab is running the latest "
+                "compatibility stubs are applied. Make sure you are running the latest "
                 "`src/topic_alignment/training.py`, then rerun only the KTO commands."
             ) from exc
         raise
