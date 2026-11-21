@@ -10,7 +10,7 @@ import pandas as pd
 from sklearn.metrics import f1_score
 
 from topic_alignment.config import learning_rate_tag, load_config, post_learning_rates, stage_budget
-from topic_alignment.data import load_prepared_subset, prepare_dataset_artifacts
+from topic_alignment.data import load_prepared_subset, make_splits_and_subsets, prepare_dataset_artifacts
 from topic_alignment.generation import INVALID, majority_vote, parse_lenient, parse_strict
 from topic_alignment.preferences import oof_fold_assignments, rejected_label_agreement, select_rejected_labels
 from topic_alignment.stats import (
@@ -130,24 +130,18 @@ class TrainerArgumentCompatibilityTests(unittest.TestCase):
         )
 
 
-class ResamplingTests(unittest.TestCase):
-    def test_each_seed_draws_a_different_stratified_subset(self) -> None:
+class ProvidedSubsetTests(unittest.TestCase):
+    def test_every_seed_uses_the_provided_subset_file(self) -> None:
         config = load_config("configs/llama31_revision.yaml")
         config["project"]["data_root"] = "data/processed_test_revision"
         root = resolve_path(config["project"]["data_root"])
         try:
             prepare_dataset_artifacts(config)
-            first = load_prepared_subset(config, 11, 100)
-            second = load_prepared_subset(config, 22, 100)
-            self.assertEqual(len(first), 100)
-            self.assertEqual(len(second), 100)
-            self.assertNotEqual(set(first["example_id"]), set(second["example_id"]))
-            self.assertEqual(set(first["label"]), set(LABELS))
-            # The largest size is the whole pool and cannot differ between seeds.
-            self.assertEqual(
-                set(load_prepared_subset(config, 11, 500)["example_id"]),
-                set(load_prepared_subset(config, 22, 500)["example_id"]),
-            )
+            _, provided = make_splits_and_subsets(config)
+            for size in [100, 500]:
+                expected = set(provided[size]["example_id"].astype(str))
+                for seed in [11, 22]:
+                    self.assertEqual(set(load_prepared_subset(config, seed, size)["example_id"].astype(str)), expected)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

@@ -9,11 +9,9 @@ project:
   results_root: results/revision/gemma3_12b
 
 protocol:
-  # Training seeds. Each seed also draws its own training subset (see below).
+  # Training seeds. Every seed trains on the provided subset file for its size
+  # (data/raw_or_samples, e.g. ds_4__task_2_train_set_50.csv).
   seeds: [11, 22, 33, 44, 55]
-  # Draw each seed's subset by stratified sampling from the largest provided train
-  # file instead of reusing the same fixed CSV. The largest size cannot be resampled.
-  resample_train_subsets: true
   budget:
     # Every stage after SFT gets the same optimizer steps and effective batch size.
     matched: true

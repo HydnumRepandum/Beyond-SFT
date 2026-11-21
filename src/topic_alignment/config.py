@@ -333,10 +333,6 @@ def budget_matched(config: dict[str, Any]) -> bool:
     return bool(budget_config(config).get("matched", False))
 
 
-def resample_train_subsets(config: dict[str, Any]) -> bool:
-    return bool(protocol_config(config).get("resample_train_subsets", False))
-
-
 def post_learning_rates(config: dict[str, Any]) -> list[float | None]:
     """Learning-rate grid for post-training stages. [None] means 'use the stage default'."""
     rates = budget_config(config).get("learning_rates")
