@@ -1,6 +1,6 @@
 # Running the revision on Curnagl (GH200)
 
-Runs the revision protocol on the UNIL Curnagl cluster: one Slurm job per task, three seeds, on one Grace Hopper GH200. The protocol is SFT, then continued SFT, SFT→DPO with four negative strategies and SFT→KTO, each at three learning rates, followed by the log-prob vs generation check. Every job records its environment, start and stop times, and energy use.
+Runs the revision protocol on the UNIL Curnagl cluster: one Slurm job per task, three seeds, on one Grace Hopper GH200. The protocol is SFT, then continued SFT, SFT→DPO with three negative strategies and SFT→KTO, each at three learning rates, followed by the log-prob vs generation check. Every job records its environment, start and stop times, and energy use.
 
 ## What the cluster gives us (from the DCSR wiki)
 
@@ -16,7 +16,7 @@ Runs the revision protocol on the UNIL Curnagl cluster: one Slurm job per task, 
 
 ## Cost estimate (before any run)
 
-`bash hpc/curnagl/submit.sh estimate` gives the estimate for each task: 3 seeds, 3 learning rates, 4 DPO strategies, 5-fold OOF, and the generation check with T=0 and T=1×5. The job requests 1 GH200, 16 CPUs and 64 GB, which costs 0.38 CHF/h at the illustrative rates.
+`bash hpc/curnagl/submit.sh estimate` gives the estimate for each task: 3 seeds, 3 learning rates, 3 DPO strategies, and the generation check with T=0 and T=1×5. The job requests 1 GH200, 16 CPUs and 64 GB, which costs 0.38 CHF/h at the illustrative rates.
 
 | task | train / test | tokens / example | GPU-h (range) | CHF (range) | walltime requested |
 |---|---|---|---|---|---|
@@ -90,7 +90,7 @@ The job itself also takes a lock, so two jobs can never write the same task.
 **Checkpoints.** A job can stop for any reason (time limit, node failure, error). Resubmitting with the same command continues where it stopped:
 
 * **Stage level:**
-  * each SFT, DPO, KTO and continued-SFT run, each out-of-fold fold and each generation run is skipped once its outputs exist;
+  * each SFT, DPO, KTO and continued-SFT run and each generation run is skipped once its outputs exist;
   * the zero-shot baseline is too.
 * **Inside a stage:** the trainer saves a checkpoint every 25 optimizer steps (about 1–3 minutes of work) and resumes from the newest complete one.
 * **Time limit:**

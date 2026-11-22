@@ -14,7 +14,7 @@ runs use `configs/llama31_curnagl.yaml`, which extends the revision config (see
 | Post-SFT budget | epochs (KTO gets K times more steps) | same optimizer steps and batch size for every stage |
 | Control arm | none | `sft_sft`: SFT continued with the same rows, steps and learning rate as SFT->DPO |
 | Post-SFT learning rate | 5e-6 | grid 5e-6, 2e-5, 1e-4, all reported |
-| DPO negatives | `random_wrong`, `hard_negative` | plus `hard_negative_oof` and `all_wrong` |
+| DPO negatives | `random_wrong`, `hard_negative` | plus `all_wrong` |
 | Statistics | best configuration per cell | paired bootstrap vs `sft_sft` and vs `sft`, Holm-adjusted |
 
 Notes:
@@ -23,7 +23,6 @@ Notes:
   (two completions), so DPO still does two forward passes per row.
 - DPO/KTO from the base model get the SFT stage's steps and batch size.
 - Every seed trains on the same provided file, so seeds differ only in training randomness.
-- `hard_negative_oof` trains K extra SFT models per cell (K = 5, fewer if a class is rarer).
 - `summary.json` in each `preferences` folder reports how often each strategy picks the
   same rejected label as `hard_negative`.
 

@@ -18,7 +18,7 @@ DEST="$RCLONE_REMOTE:$DRIVE_FOLDER/runs_$MODE/$TASK"
 STATUS=0
 
 if RCLONE="$(rclone_bin)"; then
-  common=(--transfers 4 --tpslimit 8 --exclude '**/checkpoint-*/**' --exclude '**/trainer/**' --exclude '**/oof/**' --exclude '.lock')
+  common=(--transfers 4 --tpslimit 8 --exclude '**/checkpoint-*/**' --exclude '**/trainer/**' --exclude '.lock')
   "$RCLONE" copy "$MODE_ROOT/results/llama31/$TASK" "$DEST/results" "${common[@]}" || STATUS=1
   "$RCLONE" copy "$MODE_ROOT/provenance/$TASK" "$DEST/provenance" "${common[@]}" --exclude 'comet_offline/**' || STATUS=1
   adapter_rule=(--exclude '**/adapter/**'); [[ "${SYNC_ADAPTERS:-0}" == "1" ]] && adapter_rule=()

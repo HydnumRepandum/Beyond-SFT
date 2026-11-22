@@ -315,10 +315,10 @@ def data_allocation_variants(config: dict[str, Any]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Revision protocol: budget matching, learning-rate grid, resampling, OOF negatives
+# Revision protocol: budget matching and learning-rate grid
 # ---------------------------------------------------------------------------
 
-DPO_STRATEGIES = ["random_wrong", "hard_negative", "hard_negative_oof", "all_wrong"]
+DPO_STRATEGIES = ["random_wrong", "hard_negative", "all_wrong"]
 
 
 def protocol_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -339,14 +339,6 @@ def post_learning_rates(config: dict[str, Any]) -> list[float | None]:
     if not rates:
         return [None]
     return [float(rate) for rate in rates]
-
-
-def oof_config(config: dict[str, Any]) -> dict[str, Any]:
-    payload = dict(protocol_config(config).get("hard_negatives") or {})
-    return {
-        "out_of_fold": bool(payload.get("out_of_fold", False)),
-        "folds": int(payload.get("folds", 5)),
-    }
 
 
 def _steps(row_count: int, epochs: float, effective_batch: int) -> int:

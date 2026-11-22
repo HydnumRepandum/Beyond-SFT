@@ -20,10 +20,6 @@ protocol:
     gradient_accumulation_steps: 4
     # Pre-specified grid, reported in full (no selection on the test set).
     learning_rates: [5.0e-6, 2.0e-5, 1.0e-4]
-  hard_negatives:
-    # Hard negatives from SFT models that never saw the example (K-fold).
-    out_of_fold: true
-    folds: 5
 
 dpo:
   data_allocation_variants:
@@ -31,5 +27,4 @@ dpo:
   strategies:
     - random_wrong
     - hard_negative
-    - hard_negative_oof
     - all_wrong

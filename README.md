@@ -79,10 +79,9 @@ The pipeline supports three low-performance, high-ambiguity annotation tasks der
 ## 🧪 Alignment Strategies & Data Allocation
 
 ### 1. DPO Preference Construction Strategies
-Preference alignment is framed over **closed-label choices**: the chosen answer is the gold label and the rejected answer is a wrong label. Four strategies pick the rejected label:
+Preference alignment is framed over **closed-label choices**: the chosen answer is the gold label and the rejected answer is a wrong label. Three strategies pick the rejected label:
 *   **`random_wrong`**: one wrong label drawn uniformly at random.
 *   **`hard_negative`**: the wrong label that the SFT adapter, trained on this example, scores highest.
-*   **`hard_negative_oof`**: the same, but scored by an SFT model that never saw the example (5-fold out-of-fold).
 *   **`all_wrong`**: every wrong label, giving K−1 pairs per example.
 
 ### 2. KTO Dataset Construction
@@ -109,7 +108,7 @@ Beyond-SFT-revision/
 ├── docs/                         # Revision protocol, methodological decisions, hard-case tagging
 ├── hpc/curnagl/                  # Slurm jobs, setup, submission, Drive sync, cluster README
 ├── scripts/
-│   ├── train.py                  # CLI: prepare, SFT, DPO, KTO, OOF scoring, and the full protocol
+│   ├── train.py                  # CLI: prepare, SFT, DPO, KTO, and the full protocol
 │   ├── score.py                  # Zero-shot baseline with candidate log-probability scoring
 │   ├── score_generation.py       # Free generation scoring (greedy and sampled)
 │   ├── compare_scoring.py        # Log-prob vs generation comparison

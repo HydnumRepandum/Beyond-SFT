@@ -146,7 +146,7 @@ def test_cost_estimate_covers_the_whole_grid_and_calibrates(tmp_path):
 
     stages, info = estimate_cost.plan("configs/llama31_curnagl.yaml", "ds4_task2", 1000, 3, 3, 5)
     kinds = [stage.kind for stage in stages]
-    assert kinds.count("dpo") == 3 * 3 * 4
+    assert kinds.count("dpo") == 3 * 3 * 3 and "oof-score" not in kinds
     assert kinds.count("kto") == 9 and kinds.count("sft-continue") == 9 and kinds.count("sft") == 3
     assert info["sft_steps"] == 375 and info["post_steps"] == 125
     hours = sum(stage.seconds for stage in stages) / 3600
@@ -187,7 +187,8 @@ def test_protocol_smoke_runs_only_zero_shot_sft_and_dpo(tmp_path, monkeypatch):
     train._run_protocol(args, config)
     commands = [command or script for script, command in calls]
     assert commands[0] == "score.py"  # zero-shot baseline
-    assert commands[1:5] == ["sft", "tag-hard-cases", "oof-score", "build-preferences"]
-    assert commands.count("dpo") == 4
+    assert commands[1:4] == ["sft", "tag-hard-cases", "build-preferences"]
+    assert "oof-score" not in commands
+    assert commands.count("dpo") == 3
     assert "kto" not in commands and "sft-continue" not in commands
     assert commands[-1] == "stats.py"

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import random
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +16,6 @@ from topic_alignment.config import (
     data_allocation_variants,
     learning_rate_tag,
     load_config,
-    oof_config,
     post_learning_rates,
     stage_budget,
 )
@@ -31,7 +29,7 @@ from topic_alignment.evaluation import compute_metrics_bundle
 from topic_alignment.inference import score_dataframe, write_prediction_artifacts
 from topic_alignment.modeling import create_stage_run_dir, load_model_with_adapter, save_run_metadata
 from topic_alignment.provenance import ledger_stage, stage_label
-from topic_alignment.preferences import oof_fold_assignments, rejected_label_agreement, select_rejected_labels
+from topic_alignment.preferences import rejected_label_agreement, select_rejected_labels
 from topic_alignment.prompting import build_kto_rows, build_preference_row, candidate_responses
 from topic_alignment.training import stage_overrides, train_dpo, train_kto, train_sft
 from topic_alignment.utils import resolve_path, set_global_seed, write_json, write_jsonl
@@ -199,15 +197,8 @@ def _build_preferences(args: argparse.Namespace, config: dict) -> None:
         "data_allocation": str(args.allocation),
     }
 
-    oof_path = sft_dir / "predictions_preference_source_oof.csv"
-    oof_records: dict = {}
-    if oof_path.exists():
-        oof_records = pd.read_csv(oof_path).set_index("example_id").to_dict("index")
-
     tables: dict[str, pd.DataFrame] = {}
     for strategy in config["dpo"]["strategies"]:
-        if strategy == "hard_negative_oof" and not oof_records:
-            raise RuntimeError(f"Missing {oof_path}. Run `python scripts/train.py oof-score` first.")
         rows = []
         for record in predictions_train.to_dict("records"):
             gold_label = record["label"]
@@ -217,7 +208,6 @@ def _build_preferences(args: argparse.Namespace, config: dict) -> None:
                 labels,
                 rng,
                 in_sample_record=record,
-                oof_record=oof_records.get(record["example_id"]),
             )
             for rejected_label in rejected_labels:
                 preference_row = {
@@ -253,49 +243,6 @@ def _post_stage_settings(args: argparse.Namespace, config: dict, start_from: str
     learning_rate = getattr(args, "learning_rate", None)
     budget = stage_budget(config, start_from, source_examples)
     return learning_rate, budget
-
-
-def _oof_score_stage(args: argparse.Namespace, config: dict) -> None:
-    """Score every preference-source example with an SFT model that did not train on it."""
-    sft_dir = create_stage_run_dir(config, args.seed, args.train_size, args.allocation, "sft")
-    output_path = sft_dir / "predictions_preference_source_oof.csv"
-    source_path = sft_dir / "preference_source_split.csv"
-    if not source_path.exists():
-        raise RuntimeError(f"Missing {source_path}. Run `python scripts/train.py sft` first.")
-
-    if args.allocation != "shared":
-        # The preference source is already disjoint from the SFT training rows.
-        shutil.copyfile(sft_dir / "predictions_preference_source.csv", output_path)
-        return
-
-    source_df = pd.read_csv(source_path)
-    fold_ids = oof_fold_assignments(source_df, oof_config(config)["folds"], args.seed)
-    scored_frames = []
-    for fold_id in sorted(fold_ids.unique()):
-        fold_dir = sft_dir / "oof" / f"fold_{fold_id}"
-        fold_dir.mkdir(parents=True, exist_ok=True)
-        # A fold finished before an interruption is kept and not trained again.
-        fold_scores_path = fold_dir / "scored_held_out.csv"
-        if fold_scores_path.exists():
-            print(f"[oof] fold {fold_id}: already scored, reusing {fold_scores_path}")
-            scored_frames.append(pd.read_csv(fold_scores_path))
-            continue
-        train_part = source_df[fold_ids != fold_id].reset_index(drop=True)
-        held_out = source_df[fold_ids == fold_id].reset_index(drop=True)
-        adapter_dir = train_sft(config, train_part, fold_dir, seed=args.seed)
-        model, tokenizer = load_model_with_adapter(config, adapter_dir, trainable=False)
-        scored = score_dataframe(model, tokenizer, held_out, config, progress_label=f"oof-fold-{fold_id}")
-        scored["oof_fold"] = int(fold_id)
-        scored.to_csv(fold_scores_path, index=False)
-        scored_frames.append(scored)
-        del model
-        # Fold adapters are only needed for scoring; drop them (and checkpoints) to save disk.
-        for child in fold_dir.iterdir():
-            if child != fold_scores_path:
-                shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink()
-
-    pd.concat(scored_frames, ignore_index=True).to_csv(output_path, index=False)
-    shutil.rmtree(sft_dir / "oof", ignore_errors=True)
 
 
 def _train_sft_continue_stage(args: argparse.Namespace, config: dict) -> None:
@@ -681,7 +628,6 @@ def _run_protocol(args: argparse.Namespace, config: dict) -> None:
     train_sizes = args.train_sizes or manifest["available_train_sizes"]
     learning_rates = args.learning_rates or post_learning_rates(config)
     kto_strategy = str(config.get("kto", {}).get("dataset_strategy", "all_wrong"))
-    use_oof = oof_config(config)["out_of_fold"]
     post_methods = set(args.post_methods or POST_METHODS)
 
     for seed in seeds:
@@ -696,8 +642,6 @@ def _run_protocol(args: argparse.Namespace, config: dict) -> None:
                 if not _is_done(sft_dir):
                     _run("train.py", "sft", *cell)
                 _run("train.py", "tag-hard-cases", *cell)
-                if use_oof and not (sft_dir / "predictions_preference_source_oof.csv").exists():
-                    _run("train.py", "oof-score", *cell)
                 _run("train.py", "build-preferences", *cell)
 
                 for learning_rate in learning_rates:
@@ -775,7 +719,6 @@ def build_parser() -> argparse.ArgumentParser:
     kto_parser.add_argument("--learning-rate", type=float, default=None)
 
     for name, description in [
-        ("oof-score", "Score preference-source rows with out-of-fold SFT models."),
         ("sft-continue", "Control arm: continue SFT with the post-training budget."),
     ]:
         extra_parser = subparsers.add_parser(name, description=description)
@@ -825,8 +768,6 @@ def main(argv: list[str] | None = None) -> None:
         _train_dpo_stage(args, config)
     elif args.command == "kto":
         _train_kto_stage(args, config)
-    elif args.command == "oof-score":
-        _oof_score_stage(args, config)
     elif args.command == "sft-continue":
         _train_sft_continue_stage(args, config)
     elif args.command == "full":

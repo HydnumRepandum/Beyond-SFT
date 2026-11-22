@@ -12,7 +12,7 @@ from sklearn.metrics import f1_score
 from topic_alignment.config import learning_rate_tag, load_config, post_learning_rates, stage_budget
 from topic_alignment.data import load_prepared_subset, make_splits_and_subsets, prepare_dataset_artifacts
 from topic_alignment.generation import INVALID, majority_vote, parse_lenient, parse_strict
-from topic_alignment.preferences import oof_fold_assignments, rejected_label_agreement, select_rejected_labels
+from topic_alignment.preferences import rejected_label_agreement, select_rejected_labels
 from topic_alignment.stats import (
     _macro_f1,
     collect_runs,
@@ -149,30 +149,24 @@ class ProvidedSubsetTests(unittest.TestCase):
 class PreferenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.in_sample = {"score__A": -0.1, "score__B": -3.0, "score__C": -2.0, "score__D": -5.0}
-        self.oof = {"score__A": -1.5, "score__B": -0.4, "score__C": -2.0, "score__D": -5.0}
 
     def _select(self, strategy: str) -> list[str]:
         return select_rejected_labels(
-            strategy, "A", LABELS, random.Random(0), in_sample_record=self.in_sample, oof_record=self.oof
+            strategy, "A", LABELS, random.Random(0), in_sample_record=self.in_sample
         )
 
     def test_strategies_pick_expected_rejected_labels(self) -> None:
         self.assertEqual(self._select("hard_negative"), ["C"])
-        self.assertEqual(self._select("hard_negative_oof"), ["B"])
         self.assertEqual(self._select("all_wrong"), ["B", "C", "D"])
         self.assertIn(self._select("random_wrong")[0], ["B", "C", "D"])
 
-    def test_oof_strategy_requires_oof_scores(self) -> None:
+    def test_hard_negative_requires_in_sample_scores(self) -> None:
+        with self.assertRaises(ValueError):
+            select_rejected_labels("hard_negative", "A", LABELS, random.Random(0))
+
+    def test_removed_strategy_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             select_rejected_labels("hard_negative_oof", "A", LABELS, random.Random(0), in_sample_record=self.in_sample)
-
-    def test_folds_are_stratified_and_shrink_to_rarest_class(self) -> None:
-        frame = pd.DataFrame({"label": ["A"] * 20 + ["B"] * 20 + ["C"] * 3})
-        folds = oof_fold_assignments(frame, folds=5, seed=1)
-        self.assertEqual(sorted(folds.unique()), [0, 1, 2])
-        self.assertEqual(sorted(folds[frame["label"] == "C"]), [0, 1, 2])
-        with self.assertRaises(ValueError):
-            oof_fold_assignments(pd.DataFrame({"label": ["A", "A", "B"]}), folds=5, seed=1)
 
     def test_rejected_label_agreement(self) -> None:
         hard = pd.DataFrame({"example_id": [1, 2, 3, 4], "rejected_label": ["B", "B", "C", "D"]})

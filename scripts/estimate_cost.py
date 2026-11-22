@@ -5,7 +5,7 @@
     python scripts/estimate_cost.py --task ds1_task6 --calibrate /scratch/$USER/beyond_sft/runs_full/provenance/ds4_task2
 
 The stage list is the one `train.py protocol` + `compare_scoring.py` run (baseline, then per
-seed: SFT, out-of-fold SFT, and per learning rate continued SFT, 4 x SFT->DPO, SFT->KTO; then
+seed: SFT, and per learning rate continued SFT, one SFT->DPO per strategy, SFT->KTO; then
 greedy and sampled generation). Optimizer steps come from the config exactly as training
 computes them; tokens per example from the task's prompt template and texts.
 
@@ -27,7 +27,7 @@ from pathlib import Path
 
 import _bootstrap  # noqa: F401
 
-from topic_alignment.config import load_config, oof_config, stage_budget
+from topic_alignment.config import load_config, stage_budget
 from topic_alignment.provenance import read_jsonl
 from topic_alignment.utils import resolve_path
 
@@ -106,7 +106,6 @@ def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rate
     sft = config["sft"]
     sft_batch = int(sft["per_device_train_batch_size"]) * int(sft["gradient_accumulation_steps"])
     sft_steps = math.ceil(train_rows * float(sft["num_train_epochs"]) / sft_batch)
-    folds = int(oof_config(config)["folds"]) if oof_config(config)["out_of_fold"] else 0
     post = stage_budget(config, "sft", train_rows) or {
         "max_steps": math.ceil(train_rows * 2 / 16),
         "per_device_train_batch_size": 4,
@@ -131,18 +130,6 @@ def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rate
             )
         )
         stages.append(Stage("cpu", f"{seed} tag-hard-cases", CPU_STAGE_S))
-        if folds:
-            fold_rows = train_rows * (folds - 1) / folds
-            fold_steps = math.ceil(fold_rows * float(sft["num_train_epochs"]) / sft_batch)
-            stages.append(
-                Stage(
-                    "oof-score",
-                    f"{seed} out-of-fold SFT ({folds} folds x {fold_steps} steps)",
-                    PROCESS_START_S
-                    + folds * (2 * MODEL_LOAD_S + _train_seconds(fold_steps, sft_batch, train_tokens))
-                    + _score_seconds(train_rows, test_tokens, labels),
-                )
-            )
         stages.append(Stage("cpu", f"{seed} build-preferences", CPU_STAGE_S))
         test_scoring = MODEL_LOAD_S + _score_seconds(test_rows, test_tokens, labels)
         for lr_index in range(learning_rates):
@@ -173,7 +160,6 @@ def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rate
         "tokens_per_test_example": round(test_tokens),
         "sft_steps": sft_steps,
         "post_steps": post_steps,
-        "oof_folds": folds,
         "dpo_strategies": len(dpo_strategies),
     }
     return stages, info
@@ -182,6 +168,7 @@ def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rate
 STAGE_KIND = [
     (re.compile(r"^sft-continue\b"), "sft-continue"),
     (re.compile(r"^sft\b"), "sft"),
+    # Only in ledgers from before hard_negative_oof was dropped; kept so they can still calibrate.
     (re.compile(r"^oof-score\b"), "oof-score"),
     (re.compile(r"^dpo\b"), "dpo"),
     (re.compile(r"^kto\b"), "kto"),

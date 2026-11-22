@@ -13,7 +13,7 @@
 # it checks the task is not already done or running and sets the walltime from the estimate.
 #
 # Checkpoints, at three levels:
-#   * every finished stage (SFT, each DPO/KTO/continued-SFT run, each OOF fold, each
+#   * every finished stage (SFT, each DPO/KTO/continued-SFT run, each
 #     generation run) is kept and skipped on the next start;
 #   * inside a stage the trainer saves a checkpoint every 25 optimizer steps and resumes it;
 #   * 15 minutes before the time limit Slurm sends USR1: the job stops the current stage,
@@ -58,7 +58,7 @@ RUN_SEEDS="$SEEDS"; RUN_RATES="$LEARNING_RATES"; RUN_SAMPLES="$GENERATION_SAMPLE
 POST_METHODS="${POST_METHODS:-sft-continue dpo kto}"
 if [[ "$MODE" == "smoke" ]]; then
   # Smallest data regime (50 examples), one seed, one learning rate: zero-shot, SFT
-  # (with its 5 out-of-fold folds) and SFT->DPO with the four negative strategies, then
+  # and SFT->DPO with the three negative strategies, then
   # the log-prob vs generation check. Set POST_METHODS="sft-continue dpo kto" to add the rest.
   TRAIN_SIZE=50; RUN_SEEDS="${SEEDS%% *}"; RUN_RATES="${LEARNING_RATES##* }"; RUN_SAMPLES=2
   POST_METHODS="${SMOKE_POST_METHODS:-dpo}"
@@ -147,10 +147,10 @@ finish() {  # status exit_code
   [[ -f "$LOG_DIR/${SLURM_JOB_NAME}-${SLURM_JOB_ID}.out" ]] && cp "$LOG_DIR/${SLURM_JOB_NAME}-${SLURM_JOB_ID}.out" "$ATTEMPT_DIR/job.log"
   # Small copy outside /scratch (results, predictions, provenance; no adapters).
   mkdir -p "$RESULTS_BACKUP/runs_$MODE"
-  rsync -a --exclude 'adapter/' --exclude 'trainer/' --exclude 'checkpoint-*/' --exclude 'oof/' \
+  rsync -a --exclude 'adapter/' --exclude 'trainer/' --exclude 'checkpoint-*/' \
     --exclude 'comet_offline/' --exclude '.lock' \
     "$MODE_ROOT/results" "$MODE_ROOT/provenance" "$RESULTS_BACKUP/runs_$MODE/" 2>/dev/null
-  rsync -a --exclude 'adapter/' --exclude 'trainer/' --exclude 'oof/' \
+  rsync -a --exclude 'adapter/' --exclude 'trainer/' \
     --include '*/' --include '*.csv' --include '*.json' --include '*.jsonl' --exclude '*' \
     "$MODE_ROOT/outputs/llama31/$TASK" "$RESULTS_BACKUP/runs_$MODE/outputs/" 2>/dev/null
   if [[ "$NET_DRIVE" == "0" ]]; then
