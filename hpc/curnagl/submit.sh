@@ -5,22 +5,28 @@
 #   bash hpc/curnagl/submit.sh estimate         time / cost / energy estimate for every task
 #   bash hpc/curnagl/submit.sh smoke TASK       zero-shot, SFT, SFT->DPO on 50 examples, 1 seed, 1 LR (~20-40 min)
 #   bash hpc/curnagl/submit.sh task TASK        the real run: 3 seeds, largest train size
+#   bash hpc/curnagl/submit.sh task TASK --sizes "50 100 250"   the same grid on smaller provided
+#                                               train files (no zero-shot or generation check: those
+#                                               come from the largest-size run)
 #   bash hpc/curnagl/submit.sh status           your jobs, and which tasks are done
 #
 # Options for smoke/task: --time HH:MM:SS (default: estimate x 1.5), --force (rerun a DONE
-# task), --allow-dirty (run with uncommitted code changes; the diff hash is still recorded).
+# task), --allow-dirty (run with uncommitted code changes; the diff hash is still recorded),
+# --sizes "N N ..." (task only: smaller train sizes), --after JOBID (start once that job has ended).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 source hpc/curnagl/config.env
 
 ACTION="${1:-}"; shift || true
-TASK=""; TIME=""; FORCE=0; ALLOW_DIRTY=0
+TASK=""; TIME=""; FORCE=0; ALLOW_DIRTY=0; SIZES=""; AFTER=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --time) TIME="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --sizes) SIZES="$2"; shift 2 ;;
+    --after) AFTER="$2"; shift 2 ;;
     -*) echo "unknown option $1"; exit 2 ;;
     *) TASK="$1"; shift ;;
   esac
@@ -60,8 +66,19 @@ case "$ACTION" in
     [[ -n "$TASK" ]] || die "give a task: ds4_task2, ds1_task6 or ds3_task6"
     train_size_for_task "$TASK" >/dev/null || die "unknown task $TASK"
     MODE=full; [[ "$ACTION" == smoke ]] && MODE=smoke
-    JOB_NAME="bsft-$MODE-$TASK"
-    PROV_DIR="$PROJECT_ROOT/runs_$MODE/provenance/$TASK"
+    RUN_ID="$TASK"
+    if [[ -n "$SIZES" ]]; then
+      [[ "$MODE" == full ]] || die "--sizes is only for task runs"
+      for size in $SIZES; do
+        [[ -f "data/raw_or_samples/$(task_samples_dir "$TASK")/$(task_samples_dir "$TASK")_train_set_${size}.csv" ]] \
+          || die "no provided train file of size $size for $TASK"
+      done
+      [[ -f "$PROJECT_ROOT/runs_full/provenance/$TASK/DONE" || -n "$AFTER" ]] \
+        || die "run the largest size first (bash hpc/curnagl/submit.sh task $TASK), or pass --after its job id"
+      RUN_ID="${TASK}__sizes_${SIZES// /-}"
+    fi
+    JOB_NAME="bsft-$MODE-$RUN_ID"
+    PROV_DIR="$PROJECT_ROOT/runs_$MODE/provenance/$RUN_ID"
 
     [[ -x "$VENV_DIR/bin/python" ]] || die "GH200 venv missing: run  bash hpc/curnagl/submit.sh setup  first"
     ls "$PROJECT_ROOT"/setup_report_*.txt >/dev/null 2>&1 || die "no setup report: run  bash hpc/curnagl/submit.sh setup  first"
@@ -80,7 +97,7 @@ case "$ACTION" in
       git status --short --untracked-files=no
       die "uncommitted code changes: commit them first so the manifest's git commit is the code that ran (or --allow-dirty)"
     fi
-    if [[ "$MODE" == "full" && ! -f "$PROJECT_ROOT/runs_smoke/provenance/$TASK/DONE" && ! -f "$PROJECT_ROOT/runs_smoke/provenance/ds4_task2/DONE" ]]; then
+    if [[ "$MODE" == "full" && -z "$SIZES" && ! -f "$PROJECT_ROOT/runs_smoke/provenance/$TASK/DONE" && ! -f "$PROJECT_ROOT/runs_smoke/provenance/ds4_task2/DONE" ]]; then
       echo "note: no smoke run has finished yet. Recommended first:  bash hpc/curnagl/submit.sh smoke $TASK"
       read -r -p "Submit the full run anyway? [y/N] " answer; [[ "$answer" == [yY] ]] || exit 0
     fi
@@ -88,19 +105,26 @@ case "$ACTION" in
       if [[ "$MODE" == smoke ]]; then TIME="02:00:00"
       else
         PY="$(login_python)"
-        CAL=(); [[ -f "$PROJECT_ROOT/runs_full/provenance/ds4_task2/DONE" && "$TASK" != ds4_task2 ]] \
-          && CAL=(--calibrate "$PROJECT_ROOT/runs_full/provenance/ds4_task2")
-        TIME="$("$PY" scripts/estimate_cost.py --task "$TASK" --print-walltime "${CAL[@]}")"
-        "$PY" scripts/estimate_cost.py --task "$TASK" --quiet "${CAL[@]}"
+        CAL=()
+        if [[ -n "$SIZES" && -f "$PROJECT_ROOT/runs_full/provenance/$TASK/DONE" ]]; then
+          CAL=(--calibrate "$PROJECT_ROOT/runs_full/provenance/$TASK")   # same task, largest size
+        elif [[ -f "$PROJECT_ROOT/runs_full/provenance/ds4_task2/DONE" && "$TASK" != ds4_task2 ]]; then
+          CAL=(--calibrate "$PROJECT_ROOT/runs_full/provenance/ds4_task2")
+        fi
+        SIZE_ARGS=(); [[ -n "$SIZES" ]] && SIZE_ARGS=(--train-size $SIZES --added-sizes)
+        TIME="$("$PY" scripts/estimate_cost.py --task "$TASK" "${SIZE_ARGS[@]}" --print-walltime "${CAL[@]}")"
+        "$PY" scripts/estimate_cost.py --task "$TASK" "${SIZE_ARGS[@]}" --quiet "${CAL[@]}"
       fi
     fi
     mkdir -p "$PROV_DIR"
+    DEPENDENCY=(); [[ -n "$AFTER" ]] && DEPENDENCY=(--dependency="afterany:$AFTER")
     JOB_ID="$(sbatch --parsable --account="$SLURM_ACCOUNT_NAME" --job-name="$JOB_NAME" --time="$TIME" \
-      --output="$LOG_DIR/%x-%j.out" --export=ALL,TASK_KEY="$TASK",RUN_MODE="$MODE",FORCE="$FORCE" \
+      "${DEPENDENCY[@]}" --output="$LOG_DIR/%x-%j.out" \
+      --export=ALL,TASK_KEY="$TASK",RUN_MODE="$MODE",FORCE="$FORCE",RUN_ID="$RUN_ID",TRAIN_SIZES="$SIZES" \
       hpc/curnagl/run_task.sbatch)"
-    printf '%s\tjob=%s\ttask=%s\tmode=%s\ttime=%s\tcommit=%s\tuser=%s\n' "$(date -Is)" "$JOB_ID" "$TASK" "$MODE" "$TIME" \
-      "$(git rev-parse HEAD)" "$USER" >> "$PROV_DIR/submissions.tsv"
-    echo "Submitted $JOB_NAME as job $JOB_ID (walltime $TIME)."
+    printf '%s\tjob=%s\ttask=%s\tmode=%s\tsizes=%s\tafter=%s\ttime=%s\tcommit=%s\tuser=%s\n' "$(date -Is)" "$JOB_ID" "$TASK" "$MODE" \
+      "${SIZES:-largest}" "${AFTER:-none}" "$TIME" "$(git rev-parse HEAD)" "$USER" >> "$PROV_DIR/submissions.tsv"
+    echo "Submitted $JOB_NAME as job $JOB_ID (walltime $TIME$([[ -n "$AFTER" ]] && echo ", starts after job $AFTER"))."
     echo "  log      : $LOG_DIR/$JOB_NAME-$JOB_ID.out"
     echo "  records  : $PROV_DIR"
     echo "  Comet    : project ${COMET_PROJECT_BASE}-${TASK//_/-}$([[ $MODE == smoke ]] && echo -smoke)   (python scripts/comet_status.py --task $TASK)"

@@ -80,6 +80,15 @@ bash hpc/curnagl/submit.sh task ds1_task6    # after ds4_task2 is done (estimate
 bash hpc/curnagl/submit.sh task ds3_task6
 ```
 
+The real run uses each task's largest provided train file. To add the smaller provided files (same seeds, learning rates and methods; zero-shot and the generation check are not repeated):
+
+```bash
+bash hpc/curnagl/submit.sh task ds1_task6 --sizes "50 100 250"
+bash hpc/curnagl/submit.sh task ds4_task2 --sizes "50 100 250 500" --after <job id of the ds4_task2 run>
+```
+
+Each such run has its own records in `runs_full/provenance/<task>__sizes_<sizes>/` (Drive: `provenance_sizes_<sizes>/`), writes its runs next to the largest-size ones, and recomputes the task's statistics over every size. `--after` queues the job until the given job has ended.
+
 `submit.sh task` refuses to submit in these cases:
 * the task is already `DONE` (use `--force` to rerun it);
 * a job for the task is already queued or running;

@@ -192,3 +192,27 @@ def test_protocol_smoke_runs_only_zero_shot_sft_and_dpo(tmp_path, monkeypatch):
     assert commands.count("dpo") == 3
     assert "kto" not in commands and "sft-continue" not in commands
     assert commands[-1] == "stats.py"
+
+
+def test_estimate_for_added_sizes_skips_zero_shot_and_generation():
+    env = {**os.environ, "PYTHONPATH": str(REPO / "src")}
+    def walltime(*extra):
+        out = subprocess.run(
+            [sys.executable, "scripts/estimate_cost.py", "--task", "ds4_task2", "--print-walltime", *extra],
+            cwd=REPO, env=env, capture_output=True, text=True, check=True,
+        ).stdout.split()[-1]
+        hours, minutes, _ = map(int, out.split(":"))
+        return hours * 60 + minutes
+    added = walltime("--train-size", "50", "100", "250", "500", "--added-sizes")
+    with_generation = walltime("--train-size", "50", "100", "250", "500")
+    assert added < with_generation
+    assert 0 < added
+
+
+def test_task_samples_dir_matches_the_provided_folders():
+    for task in ("ds1_task6", "ds3_task6", "ds4_task2"):
+        folder = subprocess.run(
+            ["bash", "-c", f"source hpc/curnagl/config.env >/dev/null 2>&1; task_samples_dir {task}"],
+            cwd=REPO, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert (REPO / "data" / "raw_or_samples" / folder / f"{folder}_train_set_50.csv").exists()

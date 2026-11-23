@@ -1,26 +1,29 @@
 #!/bin/bash
 # Copy one task's results and provenance to Google Drive, and upload offline Comet runs.
 #     bash hpc/curnagl/sync_results.sh full ds4_task2      (or: smoke ds4_task2)
+#     bash hpc/curnagl/sync_results.sh full ds1_task6 ds1_task6__sizes_50-100-250   (a smaller-sizes run)
 # Runs at the end of each job when the compute node can reach Drive; otherwise run it on the
 # login node. `rclone copy` only adds and updates files: nothing is ever deleted on Drive.
 #
 # Drive layout (one fixed folder, DRIVE_FOLDER in config.env):
 #   <DRIVE_FOLDER>/runs_<mode>/<task>/results/      tables (summary, contrasts, log-prob vs generation)
 #   <DRIVE_FOLDER>/runs_<mode>/<task>/provenance/   manifests, stage ledger, power logs, footprint
+#   <DRIVE_FOLDER>/runs_<mode>/<task>/provenance_<run>/   the same, for a smaller-sizes run
 #   <DRIVE_FOLDER>/runs_<mode>/<task>/outputs/      predictions + metadata per run (adapters only with SYNC_ADAPTERS=1)
 set -uo pipefail
-MODE="${1:?mode: full or smoke}"; TASK="${2:?task key}"
+MODE="${1:?mode: full or smoke}"; TASK="${2:?task key}"; RUN_ID="${3:-$TASK}"
 cd "$(dirname "$0")/../.."
 # shellcheck disable=SC1091
 source hpc/curnagl/config.env
 MODE_ROOT="$PROJECT_ROOT/runs_$MODE"
 DEST="$RCLONE_REMOTE:$DRIVE_FOLDER/runs_$MODE/$TASK"
+PROV_DEST="$DEST/provenance"; [[ "$RUN_ID" != "$TASK" ]] && PROV_DEST="$DEST/provenance_${RUN_ID#"${TASK}__"}"
 STATUS=0
 
 if RCLONE="$(rclone_bin)"; then
   common=(--transfers 4 --tpslimit 8 --exclude '**/checkpoint-*/**' --exclude '**/trainer/**' --exclude '.lock')
   "$RCLONE" copy "$MODE_ROOT/results/llama31/$TASK" "$DEST/results" "${common[@]}" || STATUS=1
-  "$RCLONE" copy "$MODE_ROOT/provenance/$TASK" "$DEST/provenance" "${common[@]}" --exclude 'comet_offline/**' || STATUS=1
+  "$RCLONE" copy "$MODE_ROOT/provenance/$RUN_ID" "$PROV_DEST" "${common[@]}" --exclude 'comet_offline/**' || STATUS=1
   adapter_rule=(--exclude '**/adapter/**'); [[ "${SYNC_ADAPTERS:-0}" == "1" ]] && adapter_rule=()
   "$RCLONE" copy "$MODE_ROOT/outputs/llama31/$TASK" "$DEST/outputs" "${common[@]}" "${adapter_rule[@]}" || STATUS=1
   if [[ $STATUS -eq 0 ]]; then
@@ -34,7 +37,7 @@ else
 fi
 
 # Comet runs logged offline on a node without internet.
-OFFLINE="$MODE_ROOT/provenance/$TASK/comet_offline"
+OFFLINE="$MODE_ROOT/provenance/$RUN_ID/comet_offline"
 if compgen -G "$OFFLINE/*.zip" >/dev/null; then
   # shellcheck disable=SC1090
   [[ -f "$SECRETS_FILE" ]] && source "$SECRETS_FILE"

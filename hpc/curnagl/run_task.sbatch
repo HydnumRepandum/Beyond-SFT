@@ -31,6 +31,7 @@
 set -uo pipefail
 TASK="${TASK_KEY:?TASK_KEY is set by submit_task.sh}"
 MODE="${RUN_MODE:-full}"            # full | smoke
+RUN_ID="${RUN_ID:-$TASK}"           # TASK, or TASK__sizes_50-100-250 for a run on smaller train sizes
 SUBMIT_DIR="${SLURM_SUBMIT_DIR:-$(pwd)}"
 # shellcheck disable=SC1091
 source "$SUBMIT_DIR/hpc/curnagl/config.env"
@@ -38,22 +39,28 @@ cd "$SUBMIT_DIR" || exit 1
 
 RESTART="${SLURM_RESTART_COUNT:-0}"
 MODE_ROOT="$PROJECT_ROOT/runs_$MODE"
-PROV_DIR="$MODE_ROOT/provenance/$TASK"
+PROV_DIR="$MODE_ROOT/provenance/$RUN_ID"
 ATTEMPT_DIR="$PROV_DIR/attempt_${SLURM_JOB_ID}_r${RESTART}"
 mkdir -p "$ATTEMPT_DIR" "$RESULTS_BACKUP"
-echo "=== $(date -Is) task=$TASK mode=$MODE job=$SLURM_JOB_ID restart=$RESTART node=$(hostname) ==="
+echo "=== $(date -Is) task=$TASK run=$RUN_ID mode=$MODE job=$SLURM_JOB_ID restart=$RESTART node=$(hostname) ==="
 
 # ------------------------------------------------------------------ one job per task
 exec 9>"$PROV_DIR/.lock"
 if ! flock -n 9; then
-  echo "Another job is already running $TASK ($PROV_DIR/.lock is held). Stopping."; exit 1
+  echo "Another job is already running $RUN_ID ($PROV_DIR/.lock is held). Stopping."; exit 1
 fi
 if [[ -f "$PROV_DIR/DONE" && "${FORCE:-0}" != "1" ]]; then
-  echo "$TASK ($MODE) is already finished: $PROV_DIR/DONE. Nothing to do."; exit 0
+  echo "$RUN_ID ($MODE) is already finished: $PROV_DIR/DONE. Nothing to do."; exit 0
 fi
 
 # ------------------------------------------------------------------ settings per mode
 TRAIN_SIZE="$(train_size_for_task "$TASK")" || exit 1
+RUN_GENERATION=1
+if [[ -n "${TRAIN_SIZES:-}" ]]; then
+  # Smaller provided train files. Zero-shot and the log-prob vs generation check come from
+  # the largest-size run of the task, so they are not repeated here.
+  TRAIN_SIZE="$TRAIN_SIZES"; RUN_GENERATION=0
+fi
 RUN_SEEDS="$SEEDS"; RUN_RATES="$LEARNING_RATES"; RUN_SAMPLES="$GENERATION_SAMPLES"
 POST_METHODS="${POST_METHODS:-sft-continue dpo kto}"
 if [[ "$MODE" == "smoke" ]]; then
@@ -154,18 +161,18 @@ finish() {  # status exit_code
     --include '*/' --include '*.csv' --include '*.json' --include '*.jsonl' --exclude '*' \
     "$MODE_ROOT/outputs/llama31/$TASK" "$RESULTS_BACKUP/runs_$MODE/outputs/" 2>/dev/null
   if [[ "$NET_DRIVE" == "0" ]]; then
-    bash hpc/curnagl/sync_results.sh "$MODE" "$TASK" || echo "Drive sync failed; run hpc/curnagl/sync_results.sh $MODE $TASK on the login node."
+    bash hpc/curnagl/sync_results.sh "$MODE" "$TASK" "$RUN_ID" || echo "Drive sync failed; run hpc/curnagl/sync_results.sh $MODE $TASK $RUN_ID on the login node."
   else
-    echo "Compute node has no Drive access: run  bash hpc/curnagl/sync_results.sh $MODE $TASK  on the login node."
+    echo "Compute node has no Drive access: run  bash hpc/curnagl/sync_results.sh $MODE $TASK $RUN_ID  on the login node."
   fi
 }
 
 # ------------------------------------------------------------------ the task
 RC=0
 run_step protocol python scripts/train.py protocol --config "$RUNTIME_CONFIG" --task "$TASK" \
-  --seeds $RUN_SEEDS --train-sizes "$TRAIN_SIZE" --learning-rates $RUN_RATES --skip-base-start \
+  --seeds $RUN_SEEDS --train-sizes $TRAIN_SIZE --learning-rates $RUN_RATES --skip-base-start \
   --post-methods $POST_METHODS || RC=$?
-if [[ $RC -eq 0 ]]; then
+if [[ $RC -eq 0 && "$RUN_GENERATION" == "1" ]]; then
   SAMPLE_ARGS=(); [[ "$RUN_SAMPLES" -gt 0 ]] && SAMPLE_ARGS=(--sample "$RUN_SAMPLES")
   run_step logprob-vs-generation python scripts/compare_scoring.py --config "$RUNTIME_CONFIG" --task "$TASK" \
     --train-size "$TRAIN_SIZE" --seeds $RUN_SEEDS "${SAMPLE_ARGS[@]}" || RC=$?
@@ -177,7 +184,7 @@ fi
 if [[ $RC -eq 0 ]]; then
   date -Is > "$PROV_DIR/DONE"
   finish completed 0
-  echo "=== $(date -Is) $TASK finished. Results: $MODE_ROOT/results/llama31/$TASK ==="
+  echo "=== $(date -Is) $RUN_ID finished. Results: $MODE_ROOT/results/llama31/$TASK ==="
   exit 0
 elif [[ $RC -eq 99 ]]; then
   if (( RESTART < MAX_REQUEUES )); then

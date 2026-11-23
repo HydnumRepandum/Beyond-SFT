@@ -222,7 +222,9 @@ def main() -> None:
     parser.add_argument("--config", default="configs/llama31_curnagl.yaml")
     parser.add_argument("--task", default=None)
     parser.add_argument("--all-tasks", action="store_true")
-    parser.add_argument("--train-size", type=int, default=None, help="Default: the task's largest size.")
+    parser.add_argument("--train-size", type=int, nargs="+", default=None, help="Default: the task's largest size.")
+    parser.add_argument("--added-sizes", action="store_true",
+                        help="Sizes added to a task whose largest-size run exists: no zero-shot scoring, no generation check.")
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--learning-rates", type=int, default=3)
     parser.add_argument("--samples", type=int, default=5, help="T=1 samples in the generation check (0 = greedy only).")
@@ -259,8 +261,14 @@ def main() -> None:
     rate_per_hour = args.gpu_rate + args.cpus * args.cpu_rate + max(0.0, args.mem_gb - 4 * args.cpus) * args.memory_rate
     grand_hours = 0.0
     for task in tasks:
-        size = args.train_size or TASK_SIZES[task]
-        stages, info = plan(args.config, task, size, args.seeds, args.learning_rates, args.samples)
+        sizes = args.train_size or [TASK_SIZES[task]]
+        size = " + ".join(str(value) for value in sizes)
+        stages, info = [], {}
+        for value in sizes:
+            size_stages, info = plan(args.config, task, value, args.seeds, args.learning_rates, args.samples)
+            if args.added_sizes:
+                size_stages = [stage for stage in size_stages if stage.kind not in ("score", "generation")]
+            stages += size_stages
         for stage in stages:
             stage.seconds *= factors.get(stage.kind, 1.0)
         hours = sum(stage.seconds for stage in stages) / 3600
