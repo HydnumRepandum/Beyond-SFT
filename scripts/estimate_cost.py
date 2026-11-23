@@ -37,6 +37,10 @@ STEP_OVERHEAD_S = 0.15  # optimizer step, logging, dataloader
 SECONDS_PER_KTOKEN_SCORE = 0.12  # forward only, one candidate sequence
 SCORE_OVERHEAD_S = 0.04  # per item
 DECODE_SECONDS_PER_TOKEN = 0.025  # 4-bit decoding, batch 1
+# Curnagl gpu-gh rates from the cluster's `Scost` tool (same as run_manifest.py).
+DEFAULT_GPU_RATE = 0.281  # CHF per GPU-hour
+DEFAULT_CPU_RATE = 0.00426  # CHF per CPU-hour
+DEFAULT_MEMORY_RATE = 0.000198  # CHF per GB-hour above 4 GB per CPU
 PROCESS_START_S = 25  # Python + Unsloth import
 MODEL_LOAD_S = 50  # 4-bit 8B from the local cache, LoRA attach
 CPU_STAGE_S = 20  # tag-hard-cases / build-preferences (no model)
@@ -229,9 +233,9 @@ def main() -> None:
     parser.add_argument("--calibrate-learning-rates", type=int, default=None)
     parser.add_argument("--cpus", type=int, default=16)
     parser.add_argument("--mem-gb", type=float, default=64)
-    parser.add_argument("--gpu-rate", type=float, default=0.30, help="CHF per GPU-hour (illustrative DCSR rate).")
-    parser.add_argument("--cpu-rate", type=float, default=0.005, help="CHF per CPU-hour.")
-    parser.add_argument("--memory-rate", type=float, default=0.0003, help="CHF per GB-hour above 4 GB per CPU.")
+    parser.add_argument("--gpu-rate", type=float, default=DEFAULT_GPU_RATE, help="CHF per GPU-hour (Curnagl Scost rate).")
+    parser.add_argument("--cpu-rate", type=float, default=DEFAULT_CPU_RATE, help="CHF per CPU-hour.")
+    parser.add_argument("--memory-rate", type=float, default=DEFAULT_MEMORY_RATE, help="CHF per GB-hour above 4 GB per CPU.")
     parser.add_argument("--margin", type=float, default=1.5, help="Walltime = estimate x margin.")
     parser.add_argument("--print-walltime", action="store_true", help="Print only the recommended --time.")
     parser.add_argument("--quiet", action="store_true", help="Totals only, no per-stage table.")
@@ -284,7 +288,7 @@ def main() -> None:
         print(f"Energy        : {energy:.1f} kWh IT ({MODULE_POWER_KW} kW module assumed; no PUE or carbon intensity applied)")
         print(f"Walltime to request: --time={walltime(hours, args.margin)} (estimate x {args.margin}; a job that runs out is requeued and resumes)")
     if len(tasks) > 1 and not args.print_walltime:
-        print(f"\nAll tasks: {grand_hours:.1f} h, {grand_hours * rate_per_hour:.2f} CHF (rates are illustrative; check the DCSR billing page).")
+        print(f"\nAll tasks: {grand_hours:.1f} h, {grand_hours * rate_per_hour:.2f} CHF (Curnagl Scost rates; run Scost on hpc/curnagl/run_task.sbatch to recheck).")
 
 
 if __name__ == "__main__":

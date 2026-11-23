@@ -12,11 +12,11 @@ Runs the revision protocol on the UNIL Curnagl cluster: one Slurm job per task, 
 | Walltime | jobs are limited to 3 days; we request ≤ 48 h and requeue if needed |
 | DCSR checkpointing (CRIU) | does **not** support GPU jobs, so checkpointing is done by our code (below) |
 | `/scratch/$USER` | fast, not backed up, files older than 2 weeks can be purged when full |
-| Billing | CPU-h, GPU-h and GB-h above 4 GB/CPU, billed per project quarterly. The wiki's rates (0.3 CHF/GPU-h, 0.005 CHF/CPU-h, 0.0003 CHF/GB-h) are **illustrative**; the real GH200 rate is on the DCSR billing page (PI only). |
+| Billing | CPU-h, GPU-h and GB-h above 4 GB/CPU, billed per project quarterly. Reports use the rates of the cluster's `Scost` tool for `gpu-gh` (0.281 CHF/GPU-h, 0.00426 CHF/CPU-h, 0.000198 CHF/GB-h); recheck with `Scost hpc/curnagl/run_task.sbatch`. |
 
 ## Cost estimate (before any run)
 
-`bash hpc/curnagl/submit.sh estimate` gives the estimate for each task: 3 seeds, 3 learning rates, 3 DPO strategies, and the generation check with T=0 and T=1×5. The job requests 1 GH200, 16 CPUs and 64 GB, which costs 0.38 CHF/h at the illustrative rates.
+`bash hpc/curnagl/submit.sh estimate` gives the estimate for each task: 3 seeds, 3 learning rates, 3 DPO strategies, and the generation check with T=0 and T=1×5. The job requests 1 GH200, 16 CPUs and 64 GB, which costs 0.349 CHF/h at the Scost rates.
 
 | task | train / test | tokens / example | GPU-h (range) | CHF (range) | walltime requested |
 |---|---|---|---|---|---|
@@ -139,7 +139,7 @@ To recompute the totals with the actual GH200 rate:
 
 ```bash
 python scripts/run_manifest.py footprint --task-dir /scratch/$USER/beyond_sft/runs_full/provenance/ds4_task2 \
-  --gpu-rate 0.30
+  --gpu-rate 0.281
 ```
 
 How energy is computed:

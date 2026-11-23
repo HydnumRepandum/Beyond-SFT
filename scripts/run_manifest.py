@@ -46,10 +46,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # carbon intensity is applied: the report gives IT energy only.
 DEFAULT_CPU_WATTS_PER_CORE = 3.5  # Grace CPU: about 250 W over 72 cores
 DEFAULT_MEMORY_WATTS_PER_GB = 0.375  # Green Algorithms default
-# Illustrative DCSR rates from the wiki page "Understanding your cluster usage costs".
-DEFAULT_GPU_RATE = 0.30  # CHF per GPU-hour
-DEFAULT_CPU_RATE = 0.005  # CHF per CPU-hour
-DEFAULT_MEMORY_RATE = 0.0003  # CHF per GB-hour above 4 GB per CPU
+# Curnagl gpu-gh rates as computed by the cluster's `Scost` tool (checked 2026-11-23).
+DEFAULT_GPU_RATE = 0.281  # CHF per GPU-hour
+DEFAULT_CPU_RATE = 0.00426  # CHF per CPU-hour
+DEFAULT_MEMORY_RATE = 0.000198  # CHF per GB-hour above 4 GB per CPU
 
 
 def _write_json(path: Path, payload: Any) -> None:
