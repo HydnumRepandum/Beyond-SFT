@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import binomtest
 
-from .config import canonical_label_ids
+from .config import DPO_STRATEGIES, canonical_label_ids
 from .utils import ensure_dir, resolve_path
 
 RUN_KEYS = ["method", "preference_strategy", "learning_rate"]
@@ -24,7 +24,12 @@ CELL_KEYS = ["train_size", "data_allocation"]
 
 
 def collect_runs(config: dict[str, Any]) -> pd.DataFrame:
-    """One row per finished run, read from each run's metadata.json."""
+    """One row per finished run, read from each run's metadata.json.
+
+    Runs of a negative strategy that is no longer in DPO_STRATEGIES (left on disk by an
+    older version of the protocol) are skipped, so they enter neither the tables nor the
+    Holm families.
+    """
     runs_root = resolve_path(config["project"]["outputs_root"]) / "runs"
     rows: list[dict[str, Any]] = []
     for metadata_path in sorted(runs_root.glob("seed_*/train_*/allocation_*/*/metadata.json")):
@@ -33,11 +38,14 @@ def collect_runs(config: dict[str, Any]) -> pd.DataFrame:
         if not predictions_path.exists():
             continue
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        strategy = str(metadata.get("preference_strategy", "na"))
+        if strategy != "na" and strategy not in DPO_STRATEGIES:
+            continue
         learning_rate = metadata.get("learning_rate_override")
         rows.append(
             {
                 "method": str(metadata["method"]),
-                "preference_strategy": str(metadata.get("preference_strategy", "na")),
+                "preference_strategy": strategy,
                 "learning_rate": "default" if learning_rate is None else f"{float(learning_rate):g}",
                 "seed": int(metadata["seed"]),
                 "train_size": str(metadata["train_size"]),

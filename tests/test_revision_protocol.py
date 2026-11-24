@@ -361,3 +361,23 @@ def test_collect_runs_adds_the_zero_shot_row():
         assert contrast_table(config, runs, "sft").empty
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_collect_runs_skips_removed_strategies():
+    config = load_config("configs/llama31_revision.yaml", task_key="ds4_task2")
+    config["project"]["outputs_root"] = "outputs/_test_removed_strategy"
+    root = resolve_path(config["project"]["outputs_root"])
+    try:
+        for name, strategy in [("sft_dpo__random_wrong", "random_wrong"), ("sft_dpo__hard_negative_oof", "hard_negative_oof")]:
+            run_dir = root / "runs" / "seed_11" / "train_50" / "allocation_shared" / name
+            run_dir.mkdir(parents=True)
+            (run_dir / "metadata.json").write_text(json.dumps(
+                {"method": "sft_dpo", "preference_strategy": strategy, "seed": 11, "train_size": 50}
+            ))
+            pd.DataFrame({"example_id": [1], "label": ["A"], "predicted_label": ["A"]}).to_csv(
+                run_dir / "predictions_test.csv", index=False
+            )
+        runs = collect_runs(config)
+        assert list(runs["preference_strategy"]) == ["random_wrong"]
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
