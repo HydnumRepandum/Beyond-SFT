@@ -1,0 +1,30 @@
+# Revision protocol for the resubmission. Inherits everything from gemma3.yaml and
+# changes only what is listed here. Outputs go to separate roots so the results of
+# the submitted manuscript are never overwritten or mixed with these.
+extends: gemma3.yaml
+
+project:
+  data_root: data/processed_revision
+  outputs_root: outputs/revision/gemma3_12b
+  results_root: results/revision/gemma3_12b
+
+protocol:
+  # Training seeds. Every seed trains on the provided subset file for its size
+  # (data/raw_or_samples, e.g. ds_4__task_2_train_set_50.csv).
+  seeds: [11, 22, 33, 44, 55]
+  budget:
+    # Every stage after SFT gets the same optimizer steps and effective batch size.
+    matched: true
+    post_epochs: 2
+    per_device_train_batch_size: 4
+    gradient_accumulation_steps: 4
+    # Pre-specified grid, reported in full (no selection on the test set).
+    learning_rates: [5.0e-6, 2.0e-5, 1.0e-4]
+
+dpo:
+  data_allocation_variants:
+    - shared
+  strategies:
+    - random_wrong
+    - hard_negative
+    - all_wrong

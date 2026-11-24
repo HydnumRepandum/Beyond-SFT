@@ -20,10 +20,11 @@ sys.path.insert(0, str(REPO / "scripts"))
 BOOKKEEPING = {"save_strategy", "save_steps", "save_total_limit"}
 
 
-def test_curnagl_config_runs_the_same_experiment_as_the_revision():
+@pytest.mark.parametrize("model", ["llama31", "gemma3"])
+def test_curnagl_config_runs_the_same_experiment_as_the_revision(model):
     for task in ["ds4_task2", "ds1_task6", "ds3_task6"]:
-        revision = load_config("configs/llama31_revision.yaml", task_key=task)
-        cluster = load_config("configs/llama31_curnagl.yaml", task_key=task)
+        revision = load_config(f"configs/{model}_revision.yaml", task_key=task)
+        cluster = load_config(f"configs/{model}_curnagl.yaml", task_key=task)
         for section in ["model", "peft", "format", "difficulty", "inference"]:
             assert cluster.get(section) == revision.get(section), section
         for section in ["sft", "dpo", "kto"]:
@@ -216,3 +217,63 @@ def test_task_samples_dir_matches_the_provided_folders():
             cwd=REPO, capture_output=True, text=True, check=True,
         ).stdout.strip()
         assert (REPO / "data" / "raw_or_samples" / folder / f"{folder}_train_set_50.csv").exists()
+
+
+def test_gemma_runs_the_llama_protocol_with_its_own_model():
+    for task in ["ds4_task2", "ds1_task6", "ds3_task6"]:
+        llama = load_config("configs/llama31_curnagl.yaml", task_key=task)
+        gemma = load_config("configs/gemma3_curnagl.yaml", task_key=task)
+        assert gemma["model"]["base_model_id"] == "unsloth/gemma-3-12b-it-qat-unsloth-bnb-4bit"
+        assert gemma["model"]["model_backend"] == "vision"
+        for section in ["protocol", "sft", "dpo", "kto", "task", "peft", "format", "inference"]:
+            assert gemma[section] == llama[section], section
+        assert gemma["project"]["outputs_root"] != llama["project"]["outputs_root"]
+
+
+def _config_env(command):
+    return subprocess.run(
+        ["bash", "-c", f"source hpc/curnagl/config.env >/dev/null 2>&1; {command}"],
+        cwd=REPO, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
+def test_model_names_in_the_cluster_scripts():
+    assert _config_env("model_run_id llama31 ds4_task2") == "ds4_task2"
+    assert _config_env("model_run_id gemma3 ds4_task2") == "gemma3__ds4_task2"
+    assert _config_env("comet_project llama31 ds4_task2 full") == "beyond-sft-curnagl-ds4-task2"
+    assert _config_env("comet_project gemma3 ds1_task6 smoke") == "beyond-sft-curnagl-gemma3-ds1-task6-smoke"
+    for model in ("llama31", "gemma3"):
+        config = load_config(f"configs/{model}_curnagl.yaml", task_key="ds4_task2")
+        assert _config_env(f"model_base_id {model}") == config["model"]["base_model_id"]
+
+
+def test_gemma_estimate_scales_a_llama_calibration(tmp_path):
+    import estimate_cost
+
+    assert estimate_cost.run_task("gemma3__ds1_task6__sizes_50-100") == "ds1_task6"
+    llama, _ = estimate_cost.plan("configs/llama31_curnagl.yaml", "ds4_task2", 1000, 3, 3, 5)
+    gemma, info = estimate_cost.plan("configs/gemma3_curnagl.yaml", "ds4_task2", 1000, 3, 3, 5)
+    scale = info["model_relative_cost"]
+    assert scale > 1
+    llama_dpo, gemma_dpo = (sum(s.seconds for s in stages if s.kind == "dpo") for stages in (llama, gemma))
+    assert gemma_dpo == pytest.approx(scale * llama_dpo)
+
+    # A Llama ledger at exactly the predicted times: Gemma's estimate stays Llama's x scale.
+    predicted, counts = estimate_cost._per_kind(llama)
+    run = tmp_path / "ds4_task2"
+    run.mkdir()
+    (run / "stage_ledger.jsonl").write_text("\n".join(
+        json.dumps({"event": "end", "level": "stage", "status": "completed",
+                    "stage": "dpo seed=11", "duration_s": predicted["dpo"] / counts["dpo"]})
+        for _ in range(3)
+    ))
+    env = {**os.environ, "PYTHONPATH": str(REPO / "src")}
+    def hours(*args):
+        out = subprocess.run(
+            [sys.executable, "scripts/estimate_cost.py", "--task", "ds4_task2", "--quiet", *args],
+            cwd=REPO, env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        return float(out.split("GPU time      : ")[1].split(" h")[0])
+    calibrated = hours("--config", "configs/gemma3_curnagl.yaml", "--calibrate", str(run),
+                       "--calibration-config", "configs/llama31_curnagl.yaml")
+    assert calibrated == pytest.approx(hours("--config", "configs/gemma3_curnagl.yaml"), abs=0.15)

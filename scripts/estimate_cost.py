@@ -10,9 +10,12 @@ greedy and sampled generation). Optimizer steps come from the config exactly as 
 computes them; tokens per example from the task's prompt template and texts.
 
 Throughput is a prior for a 4-bit Llama 3.1 8B with LoRA and gradient checkpointing on one
-GH200, not a measurement. After the first task (or the --smoke run) has finished,
+GH200, not a measurement; other models are scaled by MODEL_RELATIVE_COST (a guess from
+parameter count until one of their runs has finished). After the first task (or the --smoke run) has finished,
 `--calibrate <provenance dir>` rescales every stage kind by measured / predicted time from
-that task's stage ledger, which makes the next tasks' estimates much tighter.
+that task's stage ledger, which makes the next tasks' estimates much tighter. To estimate a
+model from another model's finished run, pass that run's config with `--calibration-config`:
+the measured times are then scaled by the ratio of the two models' relative costs.
 """
 
 from __future__ import annotations
@@ -49,6 +52,10 @@ KTO_COST_FACTOR = 2.0  # policy f+b, reference forward, KL batch
 MODULE_POWER_KW = 0.60  # average GH200 module power while training (assumption)
 CHARS_PER_TOKEN = 4.0
 ANSWER_TOKENS = 12
+
+# GPU time relative to Llama 3.1 8B, matched on base_model_id. Gemma 3 12B: 1.5x the
+# parameters, plus the larger vocabulary in the output layer.
+MODEL_RELATIVE_COST = {"meta-llama-3.1-8b": 1.0, "gemma-3-12b": 1.7}
 
 TASK_SIZES = {"ds4_task2": 1000, "ds1_task6": 500, "ds3_task6": 500}
 
@@ -93,6 +100,22 @@ def _generate_seconds(items: int, tokens: float, samples: int) -> float:
     prefill = tokens / 1000 * SECONDS_PER_KTOKEN_SCORE
     # Samples are drawn in one batched call; decoding cost grows slowly with the batch.
     return items * (prefill + ANSWER_TOKENS * DECODE_SECONDS_PER_TOKEN * (1 + 0.15 * (samples - 1)))
+
+
+def model_relative_cost(config: dict) -> float:
+    model_id = str(config["model"]["base_model_id"]).lower()
+    for key, value in MODEL_RELATIVE_COST.items():
+        if key in model_id:
+            return value
+    raise SystemExit(f"no MODEL_RELATIVE_COST entry for {model_id}: add one to scripts/estimate_cost.py")
+
+
+def run_task(run_dir_name: str) -> str:
+    """Task key of a provenance folder: ds4_task2, gemma3__ds4_task2, ds1_task6__sizes_50-100."""
+    for part in run_dir_name.split("__"):
+        if part in TASK_SIZES:
+            return part
+    raise SystemExit(f"cannot tell the task of {run_dir_name}: pass --calibrate-task")
 
 
 def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rates: int, samples: int) -> tuple[list[Stage], dict]:
@@ -166,6 +189,12 @@ def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rate
         "post_steps": post_steps,
         "dpo_strategies": len(dpo_strategies),
     }
+    scale = model_relative_cost(config)
+    if scale != 1.0:
+        info["model_relative_cost"] = scale
+        for stage in stages:
+            if stage.kind != "cpu":
+                stage.seconds *= scale
     return stages, info
 
 
@@ -229,7 +258,9 @@ def main() -> None:
     parser.add_argument("--learning-rates", type=int, default=3)
     parser.add_argument("--samples", type=int, default=5, help="T=1 samples in the generation check (0 = greedy only).")
     parser.add_argument("--calibrate", default=None, help="Provenance dir of a finished task (has stage_ledger.jsonl).")
-    parser.add_argument("--calibrate-task", default=None, help="Task of the --calibrate run (default: dir name).")
+    parser.add_argument("--calibrate-task", default=None, help="Task of the --calibrate run (default: from the dir name).")
+    parser.add_argument("--calibration-config", default=None,
+                        help="Config of the --calibrate run when it used another model (default: --config).")
     parser.add_argument("--calibrate-train-size", type=int, default=None)
     parser.add_argument("--calibrate-seeds", type=int, default=None)
     parser.add_argument("--calibrate-learning-rates", type=int, default=None)
@@ -250,10 +281,10 @@ def main() -> None:
     factors: dict[str, float] = {}
     if args.calibrate:
         calibrate_dir = Path(args.calibrate)
-        calibrate_task = args.calibrate_task or calibrate_dir.name
+        calibrate_task = args.calibrate_task or run_task(calibrate_dir.name)
         calibrate_size = args.calibrate_train_size or TASK_SIZES[calibrate_task]
         reference, _ = plan(
-            args.config, calibrate_task, calibrate_size,
+            args.calibration_config or args.config, calibrate_task, calibrate_size,
             args.calibrate_seeds or args.seeds, args.calibrate_learning_rates or args.learning_rates, args.samples,
         )
         factors = calibration_factors(calibrate_dir, *_per_kind(reference))

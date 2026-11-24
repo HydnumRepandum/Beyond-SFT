@@ -19,7 +19,8 @@
 #   * 15 minutes before the time limit Slurm sends USR1: the job stops the current stage,
 #     writes its records, syncs, and requeues itself (at most MAX_REQUEUES times).
 #
-# Provenance (for reproducibility and footprint), in $PROJECT_ROOT/runs_<mode>/provenance/<task>/:
+# Provenance (for reproducibility and footprint), in $PROJECT_ROOT/runs_<mode>/provenance/<run id>/
+# (<task> for Llama, gemma3__<task> for Gemma; __sizes_... for smaller train sizes):
 #   attempt_<job>_r<restart>/manifest_start.json  machine, GPU, driver, packages, git commit, Slurm allocation, start time
 #   attempt_<job>_r<restart>/manifest_end.json    end time, status, duration, GPU energy, sampled power
 #   attempt_<job>_r<restart>/power.csv            GPU (+ GH200 module) power every 5 s
@@ -31,7 +32,8 @@
 set -uo pipefail
 TASK="${TASK_KEY:?TASK_KEY is set by submit_task.sh}"
 MODE="${RUN_MODE:-full}"            # full | smoke
-RUN_ID="${RUN_ID:-$TASK}"           # TASK, or TASK__sizes_50-100-250 for a run on smaller train sizes
+MODEL="${MODEL:-llama31}"           # llama31 | gemma3: configs/<MODEL>_curnagl.yaml, outputs/<MODEL>
+RUN_ID="${RUN_ID:-$TASK}"           # [<model>__]TASK[__sizes_50-100-250], set by submit.sh
 SUBMIT_DIR="${SLURM_SUBMIT_DIR:-$(pwd)}"
 # shellcheck disable=SC1091
 source "$SUBMIT_DIR/hpc/curnagl/config.env"
@@ -42,7 +44,9 @@ MODE_ROOT="$PROJECT_ROOT/runs_$MODE"
 PROV_DIR="$MODE_ROOT/provenance/$RUN_ID"
 ATTEMPT_DIR="$PROV_DIR/attempt_${SLURM_JOB_ID}_r${RESTART}"
 mkdir -p "$ATTEMPT_DIR" "$RESULTS_BACKUP"
-echo "=== $(date -Is) task=$TASK run=$RUN_ID mode=$MODE job=$SLURM_JOB_ID restart=$RESTART node=$(hostname) ==="
+MODEL_CONFIG="configs/${MODEL}_curnagl.yaml"
+[[ -f "$MODEL_CONFIG" ]] || { echo "no config $MODEL_CONFIG for model $MODEL"; exit 1; }
+echo "=== $(date -Is) model=$MODEL task=$TASK run=$RUN_ID mode=$MODE job=$SLURM_JOB_ID restart=$RESTART node=$(hostname) ==="
 
 # ------------------------------------------------------------------ one job per task
 exec 9>"$PROV_DIR/.lock"
@@ -87,8 +91,7 @@ NET_COMET=1; NET_DRIVE=1
 TRACKING=false
 if [[ -n "${COMET_API_KEY:-}" && "${COMET_API_KEY}" != "PASTE_YOUR_KEY" ]]; then
   TRACKING=true
-  export COMET_PROJECT_NAME="${COMET_PROJECT_BASE}-${TASK//_/-}"
-  [[ "$MODE" == "smoke" ]] && COMET_PROJECT_NAME="${COMET_PROJECT_NAME}-smoke"
+  COMET_PROJECT_NAME="$(comet_project "$MODEL" "$TASK" "$MODE")"; export COMET_PROJECT_NAME
   if [[ "$NET_COMET" != "0" ]]; then
     # No internet on this node: log offline, upload later from the login node (sync_results.sh).
     export COMET_START_ONLINE=0 COMET_MODE=offline COMET_OFFLINE_DIRECTORY="$PROV_DIR/comet_offline"
@@ -99,10 +102,10 @@ fi
 # Runtime config: the Curnagl config + this run's storage paths.
 RUNTIME_CONFIG="$PROV_DIR/runtime_config.yaml"
 cat > "$RUNTIME_CONFIG" <<EOF
-extends: $SUBMIT_DIR/configs/llama31_curnagl.yaml
+extends: $SUBMIT_DIR/$MODEL_CONFIG
 project:
-  outputs_root: $MODE_ROOT/outputs/llama31
-  results_root: $MODE_ROOT/results/llama31
+  outputs_root: $MODE_ROOT/outputs/$MODEL
+  results_root: $MODE_ROOT/results/$MODEL
 tracking:
   enabled: $TRACKING
   project_name: ${COMET_PROJECT_NAME:-beyond-sft-curnagl}
@@ -113,8 +116,8 @@ python -m pip freeze > "$ATTEMPT_DIR/pip_freeze.txt" 2>/dev/null
 nvidia-smi -q > "$ATTEMPT_DIR/nvidia_smi_q.txt" 2>/dev/null
 { module list 2>&1; echo; df -h "$PROJECT_ROOT"; } > "$ATTEMPT_DIR/modules_and_disk.txt" 2>&1
 python scripts/run_manifest.py start --attempt-dir "$ATTEMPT_DIR" --task "$TASK" --mode "$MODE" \
-  --hash-file "$RUNTIME_CONFIG" --hash-file configs/llama31_curnagl.yaml --hash-file configs/llama31_revision.yaml \
-  --hash-file configs/llama31.yaml
+  --hash-file "$RUNTIME_CONFIG" --hash-file "$MODEL_CONFIG" --hash-file "configs/${MODEL}_revision.yaml" \
+  --hash-file "configs/${MODEL}.yaml"
 bash hpc/curnagl/power_sampler.sh "$ATTEMPT_DIR/power.csv" 5 &
 SAMPLER=$!
 disown "$SAMPLER"   # no "Terminated" noise when it is stopped
@@ -159,11 +162,11 @@ finish() {  # status exit_code
     "$MODE_ROOT/results" "$MODE_ROOT/provenance" "$RESULTS_BACKUP/runs_$MODE/" 2>/dev/null
   rsync -a --exclude 'adapter/' --exclude 'trainer/' \
     --include '*/' --include '*.csv' --include '*.json' --include '*.jsonl' --exclude '*' \
-    "$MODE_ROOT/outputs/llama31/$TASK" "$RESULTS_BACKUP/runs_$MODE/outputs/" 2>/dev/null
+    "$MODE_ROOT/outputs/$MODEL/$TASK" "$RESULTS_BACKUP/runs_$MODE/outputs$([[ $MODEL != llama31 ]] && echo "_$MODEL")/" 2>/dev/null
   if [[ "$NET_DRIVE" == "0" ]]; then
-    bash hpc/curnagl/sync_results.sh "$MODE" "$TASK" "$RUN_ID" || echo "Drive sync failed; run hpc/curnagl/sync_results.sh $MODE $TASK $RUN_ID on the login node."
+    bash hpc/curnagl/sync_results.sh "$MODE" "$TASK" "$RUN_ID" || echo "Drive sync failed; run  MODEL=$MODEL bash hpc/curnagl/sync_results.sh $MODE $TASK $RUN_ID  on the login node."
   else
-    echo "Compute node has no Drive access: run  bash hpc/curnagl/sync_results.sh $MODE $TASK $RUN_ID  on the login node."
+    echo "Compute node has no Drive access: run  MODEL=$MODEL bash hpc/curnagl/sync_results.sh $MODE $TASK $RUN_ID  on the login node."
   fi
 }
 
@@ -184,7 +187,7 @@ fi
 if [[ $RC -eq 0 ]]; then
   date -Is > "$PROV_DIR/DONE"
   finish completed 0
-  echo "=== $(date -Is) $RUN_ID finished. Results: $MODE_ROOT/results/llama31/$TASK ==="
+  echo "=== $(date -Is) $RUN_ID finished. Results: $MODE_ROOT/results/$MODEL/$TASK ==="
   exit 0
 elif [[ $RC -eq 99 ]]; then
   if (( RESTART < MAX_REQUEUES )); then

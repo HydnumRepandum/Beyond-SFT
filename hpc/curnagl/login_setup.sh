@@ -38,7 +38,7 @@ else
   echo "  -> run the printed 'rclone authorize \"drive\" ...' command on your laptop, paste the token back."
 fi
 
-echo "Downloading $BASE_MODEL_ID into $HF_HOME (about 6 GB, skipped if present) ..."
+echo "Downloading $BASE_MODEL_ID into $HF_HOME (6-8 GB, skipped if present; MODEL=gemma3 for Gemma 3 12B) ..."
 HF_HOME="$HF_HOME" "$LOGIN_VENV/bin/python" -c "from huggingface_hub import snapshot_download as s; print(s('$BASE_MODEL_ID'))"
 
 if [[ ! -f "$SECRETS_FILE" ]]; then

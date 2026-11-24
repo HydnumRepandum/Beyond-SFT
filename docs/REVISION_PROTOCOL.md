@@ -3,7 +3,8 @@
 `configs/llama31_revision.yaml` extends `configs/llama31.yaml` and writes to separate
 `outputs/revision`, `results/revision` and `data/processed_revision` folders. The cluster
 runs use `configs/llama31_curnagl.yaml`, which extends the revision config (see
-`hpc/curnagl/README.md`).
+`hpc/curnagl/README.md`). `configs/gemma3_revision.yaml` and `configs/gemma3_curnagl.yaml` are
+the same protocol for Gemma 3 12B Instruct.
 
 ## What changes
 

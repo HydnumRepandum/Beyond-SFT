@@ -1,6 +1,6 @@
 # Running the revision on Curnagl (GH200)
 
-Runs the revision protocol on the UNIL Curnagl cluster: one Slurm job per task, three seeds, on one Grace Hopper GH200. The protocol is SFT, then continued SFT, SFT→DPO with three negative strategies and SFT→KTO, each at three learning rates, followed by the log-prob vs generation check. Every job records its environment, start and stop times, and energy use.
+Runs the revision protocol on the UNIL Curnagl cluster: one Slurm job per task and model, three seeds, on one Grace Hopper GH200. Two models: Llama 3.1 8B Instruct (`llama31`, the default) and Gemma 3 12B Instruct (`gemma3`, `--model gemma3`), both 4-bit with LoRA. The protocol is SFT, then continued SFT, SFT→DPO with three negative strategies and SFT→KTO, each at three learning rates, followed by the log-prob vs generation check. Every job records its environment, start and stop times, and energy use.
 
 ## What the cluster gives us (from the DCSR wiki)
 
@@ -88,6 +88,26 @@ bash hpc/curnagl/submit.sh task ds4_task2 --sizes "50 100 250 500" --after <job 
 ```
 
 Each such run has its own records in `runs_full/provenance/<task>__sizes_<sizes>/` (Drive: `provenance_sizes_<sizes>/`), writes its runs next to the largest-size ones, and recomputes the task's statistics over every size. `--after` queues the job until the given job has ended.
+
+**Gemma 3 12B.** The same commands with `--model gemma3` run the same protocol with `configs/gemma3_curnagl.yaml`:
+
+```bash
+MODEL=gemma3 bash hpc/curnagl/login_setup.sh               # once: downloads the 4-bit Gemma 3 12B (~9 GB)
+bash hpc/curnagl/submit.sh smoke ds4_task2 --model gemma3
+bash hpc/curnagl/submit.sh task ds4_task2 --model gemma3
+bash hpc/curnagl/submit.sh task ds4_task2 --model gemma3 --sizes "50 100 250 500" --after <job id>
+```
+
+Gemma's runs are kept apart from Llama's:
+
+| | Llama 3.1 8B | Gemma 3 12B |
+|---|---|---|
+| outputs, results | `runs_full/{outputs,results}/llama31/<task>/` | `runs_full/{outputs,results}/gemma3/<task>/` |
+| provenance | `runs_full/provenance/<task>/` | `runs_full/provenance/gemma3__<task>/` |
+| Drive | `runs_full/<task>/` | `runs_full/gemma3/<task>/` |
+| Comet project | `beyond-sft-curnagl-<task>` | `beyond-sft-curnagl-gemma3-<task>` |
+
+Until a Gemma run has finished, its estimate is the Llama run of the same task times 1.7 (`MODEL_RELATIVE_COST` in `scripts/estimate_cost.py`, a guess from parameter count). After that, Gemma calibrates from its own runs. To sync a Gemma run by hand: `MODEL=gemma3 bash hpc/curnagl/sync_results.sh full <task> gemma3__<task>`.
 
 `submit.sh task` refuses to submit in these cases:
 * the task is already `DONE` (use `--force` to rerun it);
