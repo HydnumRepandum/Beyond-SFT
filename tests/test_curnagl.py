@@ -299,23 +299,22 @@ def test_from_base_trains_dpo_and_kto_without_any_sft(tmp_path, monkeypatch):
     from topic_alignment.utils import resolve_path
 
     args, config = _from_base_args(tmp_path)
-    calls = []
+    calls, rebuilt = [], []
     monkeypatch.setattr(train, "_run", lambda script, *rest: calls.append((script, *rest)))
-    with pytest.raises(SystemExit, match="Missing"):
-        train._run_protocol(args, config)
-    assert calls == []
 
     cells = {}
     for size in args.train_sizes:
-        cell = cells[size] = resolve_path(config["project"]["outputs_root"]) / "runs/seed_11" / f"train_{size}" / "allocation_shared"
-        for name in ["preferences/random_wrong.csv", "preferences/all_wrong.csv", "preferences/kto_all_wrong.csv",
-                     "sft/tagged_test_predictions.csv"]:
-            (cell / name).parent.mkdir(parents=True, exist_ok=True)
-            (cell / name).write_text("x")
+        cells[size] = resolve_path(config["project"]["outputs_root"]) / "runs/seed_11" / f"train_{size}" / "allocation_shared"
+    # Size 50 has the main protocol's files; size 100 lost them and gets them rebuilt, without any SFT file.
+    for name in ["random_wrong.csv", "all_wrong.csv", "kto_all_wrong.csv"]:
+        (cells["50"] / "preferences").mkdir(parents=True, exist_ok=True)
+        (cells["50"] / "preferences" / name).write_text("x")
+    monkeypatch.setattr(train, "_build_base_preferences", lambda config, seed, size, allocation: rebuilt.append((seed, size)))
     done = cells["50"] / "kto_all_wrong_from_base__lr2e-4"
     done.mkdir()
     (done / "predictions_test.csv").write_text("x")
     train._run_protocol(args, config)
+    assert rebuilt == [(11, "100")]
     assert [call[0] for call in calls] == ["train.py"] * 11 + ["stats.py"]  # 2 sizes x 2 rates x 3, minus the finished one
     for call in calls[:-1]:
         assert call[1] in {"dpo", "kto"} and call[call.index("--start-from") + 1] == "base"
@@ -414,3 +413,30 @@ def test_best_rate_bootstrap_picks_each_methods_own_best_rate():
     result = best_rate_bootstrap(seeds, 3, n_boot=300)["accuracy"]
     assert (result["treatment_best"], result["reference_best"]) == (1, 0)
     assert abs(result["difference"]) < 0.06 and result["ci_low"] < 0 < result["ci_high"]
+
+
+def test_rebuilt_preferences_match_the_main_protocol(tmp_path):
+    import random
+
+    import pandas as pd
+    import train
+    from topic_alignment.config import canonical_label_ids
+
+    _, config = _from_base_args(tmp_path)
+    labels = canonical_label_ids(config)
+    rng = random.Random(3)
+    records = []
+    for index in range(40):
+        record = {"example_id": index, "text": f"text {index}", "label": rng.choice(labels)}
+        record.update({f"score__{label}": rng.random() for label in labels})
+        records.append(record)
+
+    main, rebuilt = tmp_path / "main", tmp_path / "rebuilt"
+    main.mkdir(); rebuilt.mkdir()
+    train._write_preference_files(config, main, records, 22, "shared", config["dpo"]["strategies"])
+    strategies = [strategy for strategy in config["dpo"]["strategies"] if strategy != "hard_negative"]
+    train._write_preference_files(config, rebuilt, [{k: v for k, v in r.items() if not k.startswith("score__")}
+                                                    for r in records], 22, "shared", strategies, rebuilt_without_sft=True)
+    for name in ["random_wrong.csv", "all_wrong.csv", "kto_all_wrong.csv"]:
+        pd.testing.assert_frame_equal(pd.read_csv(main / name), pd.read_csv(rebuilt / name))
+    assert not (rebuilt / "hard_negative.csv").exists()

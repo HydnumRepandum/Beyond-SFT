@@ -9,7 +9,7 @@
 #                                               train files (no zero-shot or generation check: those
 #                                               come from the largest-size run)
 #   bash hpc/curnagl/submit.sh task TASK --from-base --sizes "50 100 1000"   cold-start check: DPO and KTO
-#                                               without SFT, on sizes the main run has finished (also: smoke)
+#                                               without SFT (also: smoke)
 #   bash hpc/curnagl/submit.sh status           your jobs, and which tasks are done
 #   bash hpc/curnagl/submit.sh task TASK --model gemma3   the same, with Gemma 3 12B (default: llama31)
 #
@@ -92,14 +92,8 @@ case "$ACTION" in
       RUN_ID="${BASE_RUN}__sizes_${SIZES// /-}"
     fi
     if [[ $FROM_BASE -eq 1 ]]; then
+      # Missing preference files are rebuilt inside the job from the training rows and seed.
       RUN_ID="${BASE_RUN}__from_base${RUN_ID#"$BASE_RUN"}"
-      [[ "$MODE" == smoke ]] && CHECK_SIZES=50 || CHECK_SIZES="${SIZES:-$(train_size_for_task "$TASK")}"
-      [[ "$MODE" == smoke ]] && CHECK_SEEDS="${SEEDS%% *}" || CHECK_SEEDS="$SEEDS"
-      for size in $CHECK_SIZES; do for seed in $CHECK_SEEDS; do
-        cell="$PROJECT_ROOT/runs_$MODE/outputs/$MODEL/$TASK/runs/seed_$seed/train_$size/allocation_shared"
-        [[ -f "$cell/preferences/all_wrong.csv" || -n "$AFTER" ]] \
-          || die "the main run has not finished $MODEL $TASK size $size seed $seed yet: wait for it, or pass --after its job id"
-      done; done
     fi
     JOB_NAME="bsft-$MODE-$RUN_ID"
     PROV_DIR="$PROJECT_ROOT/runs_$MODE/provenance/$RUN_ID"

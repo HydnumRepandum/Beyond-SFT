@@ -54,6 +54,13 @@ def _load_tagged_test(tagged_test_path):
     )
 
 
+def _test_frame(config: dict, tagged_test_path) -> pd.DataFrame:
+    """The SFT-tagged test set when it exists, else the plain test split (no hard-case tags)."""
+    if tagged_test_path is not None and Path(tagged_test_path).exists():
+        return _load_tagged_test(tagged_test_path)
+    return load_prepared_split(config, "test")
+
+
 def _apply_tags(dataframe: pd.DataFrame, threshold: float) -> pd.DataFrame:
     tagged = dataframe.copy()
     tagged["is_hard_primary"] = tagged["score_margin"] <= threshold
@@ -165,12 +172,45 @@ def _build_preferences(args: argparse.Namespace, config: dict) -> None:
             f"Missing {predictions_source_path}. Run `python scripts/train.py sft` first."
         )
     predictions_train = pd.read_csv(predictions_source_path)
+    _write_preference_files(
+        config, preferences_dir, predictions_train.to_dict("records"), args.seed, args.allocation,
+        config["dpo"]["strategies"],
+    )
 
-    rng = random.Random(args.seed)
+
+def _build_base_preferences(config: dict, seed: int, train_size: str, allocation: str) -> Path:
+    """Rebuild a cell's random_wrong, all_wrong and KTO preference files without SFT.
+
+    These negatives depend only on the preference-source rows and the seed, so the files
+    are the same as the main protocol's. hard_negative needs SFT scores and is left out.
+    """
+    prepare_dataset_artifacts(config)
+    source_train_df = load_prepared_subset(config, seed, train_size)
+    allocation_payload = allocate_training_rows(source_train_df, config, seed=seed, data_allocation=allocation)
+    preferences_dir = create_stage_run_dir(config, seed, train_size, allocation, "preferences")
+    strategies = [strategy for strategy in config["dpo"]["strategies"] if strategy != "hard_negative"]
+    _write_preference_files(
+        config, preferences_dir, allocation_payload["preference_source"].to_dict("records"), seed, allocation,
+        strategies, rebuilt_without_sft=True,
+    )
+    return preferences_dir
+
+
+def _write_preference_files(
+    config: dict,
+    preferences_dir: Path,
+    records: list[dict],
+    seed: int,
+    allocation: str,
+    strategies: list[str],
+    rebuilt_without_sft: bool = False,
+) -> None:
+    labels = canonical_label_ids(config)
+    rng = random.Random(seed)
     summaries: dict[str, dict[str, int | str]] = {}
     kto_strategy = str(config.get("kto", {}).get("dataset_strategy", "all_wrong"))
     kto_rows = []
-    for record in predictions_train.to_dict("records"):
+    for record in records:
         gold_label = record["label"]
         for kto_row in build_kto_rows(record["text"], gold_label, config):
             kto_rows.append(
@@ -195,13 +235,13 @@ def _build_preferences(args: argparse.Namespace, config: dict) -> None:
         "row_count": int(len(kto_output_df)),
         "desirable_row_count": int(kto_output_df["label"].sum()) if not kto_output_df.empty else 0,
         "undesirable_row_count": int((~kto_output_df["label"]).sum()) if not kto_output_df.empty else 0,
-        "data_allocation": str(args.allocation),
+        "data_allocation": str(allocation),
     }
 
     tables: dict[str, pd.DataFrame] = {}
-    for strategy in config["dpo"]["strategies"]:
+    for strategy in strategies:
         rows = []
-        for record in predictions_train.to_dict("records"):
+        for record in records:
             gold_label = record["label"]
             rejected_labels = select_rejected_labels(
                 strategy,
@@ -227,12 +267,14 @@ def _build_preferences(args: argparse.Namespace, config: dict) -> None:
         summaries[strategy] = {
             "row_count": int(len(output_df)),
             "source_example_count": int(output_df["example_id"].nunique()),
-            "data_allocation": str(args.allocation),
+            "data_allocation": str(allocation),
         }
 
     # How often each single-negative strategy picks the same label as the in-sample
     # hard negative. Chance agreement for random_wrong is 1/(K-1).
     summaries["rejected_label_agreement_with_hard_negative"] = rejected_label_agreement(tables, "hard_negative")
+    if rebuilt_without_sft:
+        summaries["rebuilt_without_sft"] = True
     write_json(preferences_dir / "summary.json", summaries)
 
 
@@ -327,7 +369,7 @@ def _write_test_outputs(
 ) -> None:
     model, tokenizer = load_model_with_adapter(config, adapter_dir, trainable=False)
     set_global_seed(seed)
-    test_df = _load_tagged_test(tagged_test_path)
+    test_df = _test_frame(config, tagged_test_path)
     predictions_test = score_dataframe(
         model,
         tokenizer,
@@ -384,7 +426,7 @@ def _train_dpo_stage(args: argparse.Namespace, config: dict) -> None:
     _, sft_adapter_dir, tagged_test_path = _sft_paths(config, args.seed, args.train_size, args.allocation)
     if args.start_from == "sft" and not sft_adapter_dir.exists():
         raise RuntimeError(f"Missing SFT adapter directory {sft_adapter_dir}. Run `python scripts/train.py sft` first.")
-    if not tagged_test_path.exists():
+    if args.start_from == "sft" and not tagged_test_path.exists():
         raise RuntimeError(f"Missing {tagged_test_path}. Run `python scripts/train.py tag-hard-cases` first.")
 
     adapter_dir = train_dpo(
@@ -448,7 +490,7 @@ def _train_kto_stage(args: argparse.Namespace, config: dict) -> None:
     _, sft_adapter_dir, tagged_test_path = _sft_paths(config, args.seed, args.train_size, args.allocation)
     if args.start_from == "sft" and not sft_adapter_dir.exists():
         raise RuntimeError(f"Missing SFT adapter directory {sft_adapter_dir}. Run `python scripts/train.py sft` first.")
-    if not tagged_test_path.exists():
+    if args.start_from == "sft" and not tagged_test_path.exists():
         raise RuntimeError(f"Missing {tagged_test_path}. Run `python scripts/train.py tag-hard-cases` first.")
 
     adapter_dir = train_kto(
@@ -616,8 +658,9 @@ def _run_from_base(args: argparse.Namespace, config: dict) -> None:
     """Cold-start check: DPO and KTO trained directly from the base model, without SFT.
 
     Uses the preference files of the main protocol, with the SFT stage's steps and batch
-    size. Nothing is prepared, trained or scored with SFT here: a cell without those files
-    stops the run. hard_negative is left out because its negatives come from SFT predictions.
+    size. A cell whose files are missing gets them rebuilt from its training rows and seed,
+    which gives the same negatives; nothing is trained or scored with SFT here. hard_negative
+    is left out because its negatives come from SFT predictions.
     """
     base = ["--config", args.config, *_selected_task_args(args)]
     seeds = args.seeds or config["task"]["subset_seeds"]
@@ -627,17 +670,12 @@ def _run_from_base(args: argparse.Namespace, config: dict) -> None:
     kto_strategy = str(config.get("kto", {}).get("dataset_strategy", "all_wrong"))
     cells = [(seed, size) for size in args.train_sizes for seed in seeds]
 
-    needed = [f"preferences/{name}.csv" for name in [*FROM_BASE_STRATEGIES, f"kto_{kto_strategy}"]]
-    needed.append("sft/tagged_test_predictions.csv")
-    runs_root = resolve_path(config["project"]["outputs_root"]) / "runs"
-    missing = [
-        str(path)
-        for seed, size in cells
-        for path in (runs_root / f"seed_{seed}" / f"train_{size}" / "allocation_shared" / name for name in needed)
-        if not path.exists()
-    ]
-    if missing:
-        raise SystemExit("Run the main protocol on these cells first. Missing: " + ", ".join(missing))
+    needed = [f"{name}.csv" for name in [*FROM_BASE_STRATEGIES, f"kto_{kto_strategy}"]]
+    for seed, size in cells:
+        preferences_dir = create_stage_run_dir(config, seed, size, "shared", "preferences")
+        if not all((preferences_dir / name).exists() for name in needed):
+            print(f"Rebuilding preference files for seed {seed}, size {size}", flush=True)
+            _build_base_preferences(config, seed, str(size), "shared")
 
     for seed, size in cells:
         cell = [*base, "--seed", str(seed), "--train-size", str(size), "--allocation", "shared"]
