@@ -8,6 +8,8 @@
 #   bash hpc/curnagl/submit.sh task TASK --sizes "50 100 250"   the same grid on smaller provided
 #                                               train files (no zero-shot or generation check: those
 #                                               come from the largest-size run)
+#   bash hpc/curnagl/submit.sh task TASK --from-base --sizes "50 100 1000"   cold-start check: DPO and KTO
+#                                               without SFT, on sizes the main run has finished (also: smoke)
 #   bash hpc/curnagl/submit.sh status           your jobs, and which tasks are done
 #   bash hpc/curnagl/submit.sh task TASK --model gemma3   the same, with Gemma 3 12B (default: llama31)
 #
@@ -21,13 +23,14 @@ cd "$(dirname "$0")/../.."
 source hpc/curnagl/config.env
 
 ACTION="${1:-}"; shift || true
-TASK=""; TIME=""; FORCE=0; ALLOW_DIRTY=0; SIZES=""; AFTER=""
+TASK=""; TIME=""; FORCE=0; ALLOW_DIRTY=0; SIZES=""; AFTER=""; FROM_BASE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --time) TIME="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     --sizes) SIZES="$2"; shift 2 ;;
+    --from-base) FROM_BASE=1; shift ;;
     --after) AFTER="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
     -*) echo "unknown option $1"; exit 2 ;;
@@ -88,6 +91,16 @@ case "$ACTION" in
         || die "run the largest size first (bash hpc/curnagl/submit.sh task $TASK --model $MODEL), or pass --after its job id"
       RUN_ID="${BASE_RUN}__sizes_${SIZES// /-}"
     fi
+    if [[ $FROM_BASE -eq 1 ]]; then
+      RUN_ID="${BASE_RUN}__from_base${RUN_ID#"$BASE_RUN"}"
+      [[ "$MODE" == smoke ]] && CHECK_SIZES=50 || CHECK_SIZES="${SIZES:-$(train_size_for_task "$TASK")}"
+      [[ "$MODE" == smoke ]] && CHECK_SEEDS="${SEEDS%% *}" || CHECK_SEEDS="$SEEDS"
+      for size in $CHECK_SIZES; do for seed in $CHECK_SEEDS; do
+        cell="$PROJECT_ROOT/runs_$MODE/outputs/$MODEL/$TASK/runs/seed_$seed/train_$size/allocation_shared"
+        [[ -f "$cell/preferences/all_wrong.csv" || -n "$AFTER" ]] \
+          || die "the main run has not finished $MODEL $TASK size $size seed $seed yet: wait for it, or pass --after its job id"
+      done; done
+    fi
     JOB_NAME="bsft-$MODE-$RUN_ID"
     PROV_DIR="$PROJECT_ROOT/runs_$MODE/provenance/$RUN_ID"
 
@@ -108,7 +121,7 @@ case "$ACTION" in
       git status --short --untracked-files=no
       die "uncommitted code changes: commit them first so the manifest's git commit is the code that ran (or --allow-dirty)"
     fi
-    if [[ "$MODE" == "full" && -z "$SIZES" && ! -f "$PROJECT_ROOT/runs_smoke/provenance/$BASE_RUN/DONE" \
+    if [[ "$MODE" == "full" && -z "$SIZES" && $FROM_BASE -eq 0 && ! -f "$PROJECT_ROOT/runs_smoke/provenance/$BASE_RUN/DONE" \
           && ! -f "$PROJECT_ROOT/runs_smoke/provenance/$(model_run_id "$MODEL" ds4_task2)/DONE" ]]; then
       echo "note: no $MODEL smoke run has finished yet. Recommended first:  bash hpc/curnagl/submit.sh smoke $TASK --model $MODEL"
       read -r -p "Submit the full run anyway? [y/N] " answer; [[ "$answer" == [yY] ]] || exit 0
@@ -119,7 +132,7 @@ case "$ACTION" in
         PY="$(login_python)"
         CAL=()
         FIRST_TASK_RUN="$(model_run_id "$MODEL" ds4_task2)"
-        if [[ -n "$SIZES" && -f "$PROJECT_ROOT/runs_full/provenance/$BASE_RUN/DONE" ]]; then
+        if [[ ( -n "$SIZES" || $FROM_BASE -eq 1 ) && -f "$PROJECT_ROOT/runs_full/provenance/$BASE_RUN/DONE" ]]; then
           CAL=(--calibrate "$PROJECT_ROOT/runs_full/provenance/$BASE_RUN")   # same model and task, largest size
         elif [[ -f "$PROJECT_ROOT/runs_full/provenance/$FIRST_TASK_RUN/DONE" && "$TASK" != ds4_task2 ]]; then
           CAL=(--calibrate "$PROJECT_ROOT/runs_full/provenance/$FIRST_TASK_RUN")
@@ -128,6 +141,7 @@ case "$ACTION" in
           CAL=(--calibrate "$PROJECT_ROOT/runs_full/provenance/$TASK" --calibration-config configs/llama31_curnagl.yaml)
         fi
         SIZE_ARGS=(); [[ -n "$SIZES" ]] && SIZE_ARGS=(--train-size $SIZES --added-sizes)
+        [[ $FROM_BASE -eq 1 ]] && SIZE_ARGS+=(--from-base --learning-rates "$(wc -w <<< "$FROM_BASE_LEARNING_RATES" | tr -d ' ')")
         TIME="$("$PY" scripts/estimate_cost.py --config "$CONFIG" --task "$TASK" "${SIZE_ARGS[@]}" --print-walltime "${CAL[@]}")"
         "$PY" scripts/estimate_cost.py --config "$CONFIG" --task "$TASK" "${SIZE_ARGS[@]}" --quiet "${CAL[@]}"
       fi
@@ -136,7 +150,7 @@ case "$ACTION" in
     DEPENDENCY=(); [[ -n "$AFTER" ]] && DEPENDENCY=(--dependency="afterany:$AFTER")
     JOB_ID="$(sbatch --parsable --account="$SLURM_ACCOUNT_NAME" --job-name="$JOB_NAME" --time="$TIME" \
       "${DEPENDENCY[@]}" --output="$LOG_DIR/%x-%j.out" \
-      --export=ALL,TASK_KEY="$TASK",MODEL="$MODEL",RUN_MODE="$MODE",FORCE="$FORCE",RUN_ID="$RUN_ID",TRAIN_SIZES="$SIZES" \
+      --export=ALL,TASK_KEY="$TASK",MODEL="$MODEL",RUN_MODE="$MODE",FORCE="$FORCE",RUN_ID="$RUN_ID",TRAIN_SIZES="$SIZES",FROM_BASE="$FROM_BASE" \
       hpc/curnagl/run_task.sbatch)"
     printf '%s\tjob=%s\tmodel=%s\ttask=%s\tmode=%s\tsizes=%s\tafter=%s\ttime=%s\tcommit=%s\tuser=%s\n' "$(date -Is)" "$JOB_ID" "$MODEL" "$TASK" "$MODE" \
       "${SIZES:-largest}" "${AFTER:-none}" "$TIME" "$(git rev-parse HEAD)" "$USER" >> "$PROV_DIR/submissions.tsv"
@@ -146,5 +160,5 @@ case "$ACTION" in
     echo "  Comet    : project $(comet_project "$MODEL" "$TASK" "$MODE")   (python scripts/comet_status.py --task $TASK)"
     ;;
   *)
-    sed -n '2,12p' "$0"; exit 2 ;;
+    sed -n '2,15p' "$0"; exit 2 ;;
 esac

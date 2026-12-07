@@ -375,5 +375,11 @@ def stage_budget(config: dict[str, Any], start_from: str, source_row_count: int)
     }
 
 
+# Negatives that do not depend on an SFT model's predictions (hard_negative does).
+FROM_BASE_STRATEGIES = ["random_wrong", "all_wrong"]
+# DPO / KTO trained directly from the base model, as named in each run's metadata.
+FROM_BASE_METHODS = ["dpo", "kto"]
+
+
 def learning_rate_tag(learning_rate: float | None) -> str:
     return "" if learning_rate is None else f"__lr{float(learning_rate):.0e}".replace("e-0", "e-")

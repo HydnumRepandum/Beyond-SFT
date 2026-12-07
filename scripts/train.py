@@ -12,6 +12,7 @@ import _bootstrap  # noqa: F401
 
 from topic_alignment.config import (
     DPO_STRATEGIES,
+    FROM_BASE_STRATEGIES,
     canonical_label_ids,
     data_allocation_variants,
     learning_rate_tag,
@@ -611,12 +612,56 @@ def _run_full(args: argparse.Namespace, config: dict) -> None:
     _run("aggregate.py", "--config", args.config, *task_args)
 
 
+def _run_from_base(args: argparse.Namespace, config: dict) -> None:
+    """Cold-start check: DPO and KTO trained directly from the base model, without SFT.
+
+    Uses the preference files of the main protocol, with the SFT stage's steps and batch
+    size. Nothing is prepared, trained or scored with SFT here: a cell without those files
+    stops the run. hard_negative is left out because its negatives come from SFT predictions.
+    """
+    base = ["--config", args.config, *_selected_task_args(args)]
+    seeds = args.seeds or config["task"]["subset_seeds"]
+    if not args.train_sizes:
+        raise SystemExit("--from-base needs --train-sizes")
+    learning_rates = args.learning_rates or post_learning_rates(config)
+    kto_strategy = str(config.get("kto", {}).get("dataset_strategy", "all_wrong"))
+    cells = [(seed, size) for size in args.train_sizes for seed in seeds]
+
+    needed = [f"preferences/{name}.csv" for name in [*FROM_BASE_STRATEGIES, f"kto_{kto_strategy}"]]
+    needed.append("sft/tagged_test_predictions.csv")
+    runs_root = resolve_path(config["project"]["outputs_root"]) / "runs"
+    missing = [
+        str(path)
+        for seed, size in cells
+        for path in (runs_root / f"seed_{seed}" / f"train_{size}" / "allocation_shared" / name for name in needed)
+        if not path.exists()
+    ]
+    if missing:
+        raise SystemExit("Run the main protocol on these cells first. Missing: " + ", ".join(missing))
+
+    for seed, size in cells:
+        cell = [*base, "--seed", str(seed), "--train-size", str(size), "--allocation", "shared"]
+        for learning_rate in learning_rates:
+            tag = learning_rate_tag(learning_rate)
+            lr_args = [] if learning_rate is None else ["--learning-rate", str(learning_rate)]
+            for strategy in FROM_BASE_STRATEGIES:
+                if not _is_done(create_stage_run_dir(config, seed, size, "shared", f"dpo_{strategy}_from_base{tag}")):
+                    _run("train.py", "dpo", *cell, *lr_args, "--preference-strategy", strategy, "--start-from", "base")
+            if not _is_done(create_stage_run_dir(config, seed, size, "shared", f"kto_{kto_strategy}_from_base{tag}")):
+                _run("train.py", "kto", *cell, *lr_args, "--start-from", "base")
+
+    _run("stats.py", *base)
+
+
 def _run_protocol(args: argparse.Namespace, config: dict) -> None:
     """Revision grid: seeds x train sizes x learning rates, with the continued-SFT control.
 
     Every stage is skipped when its test predictions already exist, so the command can
     be re-run after an interruption (time limit, requeue).
     """
+    if getattr(args, "from_base", False):
+        _run_from_base(args, config)
+        return
     manifest = prepare_dataset_artifacts(config)
     task_args = _selected_task_args(args)
     base = ["--config", args.config, *task_args]
@@ -737,6 +782,9 @@ def build_parser() -> argparse.ArgumentParser:
     protocol_parser.add_argument("--train-sizes", nargs="*", default=None, help="Subset of train sizes to run.")
     protocol_parser.add_argument("--learning-rates", type=float, nargs="*", default=None)
     protocol_parser.add_argument("--skip-base-start", action="store_true", help="Skip DPO/KTO without prior SFT.")
+    protocol_parser.add_argument(
+        "--from-base", action="store_true", help="Only DPO/KTO from the base model, without SFT (cold-start check)."
+    )
     protocol_parser.add_argument(
         "--post-methods",
         nargs="*",

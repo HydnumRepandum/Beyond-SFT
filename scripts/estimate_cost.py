@@ -30,7 +30,7 @@ from pathlib import Path
 
 import _bootstrap  # noqa: F401
 
-from topic_alignment.config import load_config, stage_budget
+from topic_alignment.config import FROM_BASE_STRATEGIES, load_config, stage_budget
 from topic_alignment.provenance import read_jsonl
 from topic_alignment.utils import resolve_path
 
@@ -118,7 +118,8 @@ def run_task(run_dir_name: str) -> str:
     raise SystemExit(f"cannot tell the task of {run_dir_name}: pass --calibrate-task")
 
 
-def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rates: int, samples: int) -> tuple[list[Stage], dict]:
+def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rates: int, samples: int,
+         from_base: bool = False) -> tuple[list[Stage], dict]:
     config = load_config(config_path, task_key=task)
     task_cfg = config["task"]
     samples_dir = resolve_path(task_cfg["samples_dir"])
@@ -142,6 +143,25 @@ def plan(config_path: str, task: str, train_size: int, seeds: int, learning_rate
     post_steps = int(post["max_steps"])
     dpo_strategies = list(config["dpo"]["strategies"])
     process = PROCESS_START_S + MODEL_LOAD_S
+
+    if from_base:
+        # No SFT, zero-shot or generation: DPO and KTO from the base model, with the SFT stage's steps.
+        stages = []
+        test_scoring = MODEL_LOAD_S + _score_seconds(test_rows, test_tokens, labels)
+        for seed_index in range(seeds):
+            for lr_index in range(learning_rates):
+                for kind, name, factor in [
+                    *(("dpo", f"DPO {strategy}", DPO_COST_FACTOR) for strategy in FROM_BASE_STRATEGIES),
+                    ("kto", "KTO", KTO_COST_FACTOR),
+                ]:
+                    stages.append(Stage(
+                        kind, f"seed#{seed_index + 1} lr#{lr_index + 1} {name} from base",
+                        (process + MODEL_LOAD_S + _train_seconds(sft_steps, sft_batch, train_tokens, factor) + test_scoring)
+                        * model_relative_cost(config),
+                    ))
+        stages.append(Stage("cpu", "stats + tables", 60))
+        return stages, {"train_rows": train_rows, "test_rows": test_rows, "labels": labels, "steps": sft_steps,
+                        "dpo_strategies": len(FROM_BASE_STRATEGIES), "model_relative_cost": model_relative_cost(config)}
 
     stages: list[Stage] = [Stage("score", "baseline zero-shot scoring", process + _score_seconds(test_rows, test_tokens, labels))]
     for seed_index in range(seeds):
@@ -254,6 +274,7 @@ def main() -> None:
     parser.add_argument("--train-size", type=int, nargs="+", default=None, help="Default: the task's largest size.")
     parser.add_argument("--added-sizes", action="store_true",
                         help="Sizes added to a task whose largest-size run exists: no zero-shot scoring, no generation check.")
+    parser.add_argument("--from-base", action="store_true", help="Only DPO/KTO from the base model (no SFT).")
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--learning-rates", type=int, default=3)
     parser.add_argument("--samples", type=int, default=5, help="T=1 samples in the generation check (0 = greedy only).")
@@ -285,7 +306,8 @@ def main() -> None:
         calibrate_size = args.calibrate_train_size or TASK_SIZES[calibrate_task]
         reference, _ = plan(
             args.calibration_config or args.config, calibrate_task, calibrate_size,
-            args.calibrate_seeds or args.seeds, args.calibrate_learning_rates or args.learning_rates, args.samples,
+            args.calibrate_seeds or args.seeds, args.calibrate_learning_rates or (3 if args.from_base else args.learning_rates),
+            args.samples,
         )
         factors = calibration_factors(calibrate_dir, *_per_kind(reference))
 
@@ -296,7 +318,7 @@ def main() -> None:
         size = " + ".join(str(value) for value in sizes)
         stages, info = [], {}
         for value in sizes:
-            size_stages, info = plan(args.config, task, value, args.seeds, args.learning_rates, args.samples)
+            size_stages, info = plan(args.config, task, value, args.seeds, args.learning_rates, args.samples, args.from_base)
             if args.added_sizes:
                 size_stages = [stage for stage in size_stages if stage.kind not in ("score", "generation")]
             stages += size_stages

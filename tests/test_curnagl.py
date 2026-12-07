@@ -277,3 +277,140 @@ def test_gemma_estimate_scales_a_llama_calibration(tmp_path):
     calibrated = hours("--config", "configs/gemma3_curnagl.yaml", "--calibrate", str(run),
                        "--calibration-config", "configs/llama31_curnagl.yaml")
     assert calibrated == pytest.approx(hours("--config", "configs/gemma3_curnagl.yaml"), abs=0.15)
+
+
+def _from_base_args(tmp_path):
+    import argparse
+
+    runtime = tmp_path / "runtime.yaml"
+    runtime.write_text(
+        f"extends: {REPO / 'configs' / 'gemma3_curnagl.yaml'}\n"
+        f"project:\n  outputs_root: {tmp_path / 'outputs'}\n  results_root: {tmp_path / 'results'}\n"
+        "tracking:\n  enabled: false\n"
+    )
+    config = load_config(str(runtime), task_key="ds4_task2")
+    args = argparse.Namespace(config=str(runtime), task="ds4_task2", seeds=[11], train_sizes=["50", "100"],
+                              learning_rates=[1e-4, 2e-4], skip_base_start=False, post_methods=None, from_base=True)
+    return args, config
+
+
+def test_from_base_trains_dpo_and_kto_without_any_sft(tmp_path, monkeypatch):
+    import train
+    from topic_alignment.utils import resolve_path
+
+    args, config = _from_base_args(tmp_path)
+    calls = []
+    monkeypatch.setattr(train, "_run", lambda script, *rest: calls.append((script, *rest)))
+    with pytest.raises(SystemExit, match="Missing"):
+        train._run_protocol(args, config)
+    assert calls == []
+
+    cells = {}
+    for size in args.train_sizes:
+        cell = cells[size] = resolve_path(config["project"]["outputs_root"]) / "runs/seed_11" / f"train_{size}" / "allocation_shared"
+        for name in ["preferences/random_wrong.csv", "preferences/all_wrong.csv", "preferences/kto_all_wrong.csv",
+                     "sft/tagged_test_predictions.csv"]:
+            (cell / name).parent.mkdir(parents=True, exist_ok=True)
+            (cell / name).write_text("x")
+    done = cells["50"] / "kto_all_wrong_from_base__lr2e-4"
+    done.mkdir()
+    (done / "predictions_test.csv").write_text("x")
+    train._run_protocol(args, config)
+    assert [call[0] for call in calls] == ["train.py"] * 11 + ["stats.py"]  # 2 sizes x 2 rates x 3, minus the finished one
+    for call in calls[:-1]:
+        assert call[1] in {"dpo", "kto"} and call[call.index("--start-from") + 1] == "base"
+        assert "hard_negative" not in call
+
+
+def test_from_base_estimate_has_only_dpo_and_kto():
+    import estimate_cost
+
+    stages, info = estimate_cost.plan("configs/gemma3_curnagl.yaml", "ds4_task2", 50, 3, 4, 5, from_base=True)
+    kinds = [stage.kind for stage in stages]
+    assert (kinds.count("dpo"), kinds.count("kto"), kinds.count("cpu"), len(kinds)) == (24, 12, 1, 37)
+    assert info["steps"] == 19
+
+
+def test_from_base_statistics_stay_out_of_the_main_tables(tmp_path):
+    import numpy as np
+    import pandas as pd
+
+    from topic_alignment.config import canonical_label_ids, learning_rate_tag
+    from topic_alignment.stats import collect_runs, write_statistics
+    from topic_alignment.utils import resolve_path
+
+    _, config = _from_base_args(tmp_path)
+    runs_root = resolve_path(config["project"]["outputs_root"]) / "runs"
+    labels = canonical_label_ids(config)
+    rng = np.random.default_rng(0)
+    gold = rng.choice(labels, size=120)
+
+    def write(folder, accuracy, metadata=None):
+        folder.mkdir(parents=True)
+        guess = np.where(rng.random(120) < accuracy, gold, labels[0])
+        pd.DataFrame({"example_id": range(120), "label": gold, "predicted_label": guess}).to_csv(
+            folder / "predictions_test.csv", index=False)
+        if metadata:
+            (folder / "metadata.json").write_text(json.dumps(
+                {"train_size": "50", "data_allocation": "shared", **metadata}))
+
+    write(runs_root / "baseline", 0.2)
+    for seed in (11, 22, 33):
+        cell = runs_root / f"seed_{seed}" / "train_50" / "allocation_shared"
+        write(cell / "sft", 0.8, {"method": "sft", "seed": seed})
+        for rate in (1e-4, 2e-4):
+            tag = learning_rate_tag(rate)
+            for method, strategy in (("dpo", "all_wrong"), ("kto", "all_wrong")):
+                shared = {"seed": seed, "preference_strategy": strategy, "learning_rate_override": rate}
+                write(cell / f"{method}_{strategy}_from_base{tag}", 0.9 if method == "dpo" else 0.2, {"method": method, **shared})
+                if rate == 1e-4:
+                    write(cell / f"{method}_{strategy}_from_sft{tag}", 0.8, {"method": f"sft_{method}", **shared})
+            if rate == 1e-4:
+                write(cell / f"sft_continued_from_sft{tag}", 0.8, {"method": "sft_sft", "seed": seed, "learning_rate_override": rate})
+
+    assert not set(collect_runs(config)["method"]) & {"dpo", "kto"}
+    outputs = write_statistics(config, n_boot=200)
+    for key in ("summary", "contrasts_vs_sft", "contrasts_vs_sft_sft"):
+        assert not set(pd.read_csv(outputs[key])["method"]) & {"dpo", "kto"}, key
+
+    tables = {name: pd.read_csv(outputs[f"from_base_contrasts_vs_{name}"]) for name in ("zero_shot", "sft", "after_sft")}
+    assert {name: len(table) for name, table in tables.items()} == {"zero_shot": 4, "sft": 4, "after_sft": 2}
+    for table in tables.values():
+        assert set(table["method"]) == {"dpo", "kto"} and (table["seed_count"] == 3).all()
+    dpo = tables["zero_shot"].query("method == 'dpo'")
+    assert (dpo["accuracy_ci_low"] > 0.2).all()
+    pairs = set(zip(tables["after_sft"]["method"], tables["after_sft"]["reference"]))
+    assert pairs == {("dpo", "sft_dpo"), ("kto", "sft_kto")}
+
+    # Direct DPO-vs-KTO test, matched on seed, size and learning rate.
+    main = pd.read_csv(outputs["contrasts_dpo_vs_kto"])
+    assert list(zip(main["method"], main["preference_strategy"], main["reference"])) == [("sft_dpo", "all_wrong", "sft_kto")]
+    assert (main["seed_count"] == 3).all()
+    from_base = pd.read_csv(outputs["from_base_contrasts_vs_kto"])
+    assert set(from_base["method"]) == {"dpo"} and set(from_base["reference"]) == {"kto"}
+    assert sorted(from_base["learning_rate"].astype(str)) == ["0.0001", "0.0002"]
+    assert (from_base["accuracy_ci_low"] > 0.4).all() and (from_base["accuracy_p_holm"] < 0.05).all()
+    best = pd.read_csv(outputs["contrasts_dpo_vs_kto_best_rate"], dtype={"learning_rates": str})
+    assert len(best) == 1 and best["learning_rates"].iloc[0] == "0.0001"
+    from_base_best = pd.read_csv(outputs["from_base_contrasts_vs_kto_best_rate"], dtype={"learning_rates": str})
+    assert len(from_base_best) == 1 and from_base_best["learning_rates"].iloc[0] == "0.0001 0.0002"
+    assert (from_base_best["accuracy_ci_low"] > 0.4).all()
+
+
+def test_best_rate_bootstrap_picks_each_methods_own_best_rate():
+    import numpy as np
+
+    from topic_alignment.stats import best_rate_bootstrap
+
+    rng = np.random.default_rng(1)
+    y_true = rng.integers(0, 3, size=200)
+
+    def predictions(accuracy):
+        return np.where(rng.random(200) < accuracy, y_true, (y_true + 1) % 3)
+
+    # Treatment is best at its second rate, reference at its first; best-vs-best is about 0.
+    seeds = [(y_true, np.stack([predictions(0.3), predictions(0.8)]), np.stack([predictions(0.8), predictions(0.3)]))
+             for _ in range(3)]
+    result = best_rate_bootstrap(seeds, 3, n_boot=300)["accuracy"]
+    assert (result["treatment_best"], result["reference_best"]) == (1, 0)
+    assert abs(result["difference"]) < 0.06 and result["ci_low"] < 0 < result["ci_high"]

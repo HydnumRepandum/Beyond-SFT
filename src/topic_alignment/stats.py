@@ -16,19 +16,20 @@ import numpy as np
 import pandas as pd
 from scipy.stats import binomtest
 
-from .config import DPO_STRATEGIES, canonical_label_ids
+from .config import DPO_STRATEGIES, FROM_BASE_METHODS, canonical_label_ids
 from .utils import ensure_dir, resolve_path
 
 RUN_KEYS = ["method", "preference_strategy", "learning_rate"]
 CELL_KEYS = ["train_size", "data_allocation"]
 
 
-def collect_runs(config: dict[str, Any]) -> pd.DataFrame:
+def collect_runs(config: dict[str, Any], from_base: bool = False) -> pd.DataFrame:
     """One row per finished run, read from each run's metadata.json.
 
     Runs of a negative strategy that is no longer in DPO_STRATEGIES (left on disk by an
     older version of the protocol) are skipped, so they enter neither the tables nor the
-    Holm families.
+    Holm families. DPO/KTO trained from the base model are a separate experiment with its
+    own tables, so they are skipped too unless `from_base` is set.
     """
     runs_root = resolve_path(config["project"]["outputs_root"]) / "runs"
     rows: list[dict[str, Any]] = []
@@ -40,6 +41,8 @@ def collect_runs(config: dict[str, Any]) -> pd.DataFrame:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         strategy = str(metadata.get("preference_strategy", "na"))
         if strategy != "na" and strategy not in DPO_STRATEGIES:
+            continue
+        if not from_base and str(metadata["method"]) in FROM_BASE_METHODS:
             continue
         learning_rate = metadata.get("learning_rate_override")
         rows.append(
@@ -211,7 +214,7 @@ def contrast_table(
     """
     labels = canonical_label_ids(config)
     reference_runs = runs[runs["method"] == reference_method]
-    match_on_learning_rate = reference_method != "sft"
+    match_on_learning_rate = reference_method not in {"sft", "zero_shot"}
     rows: list[dict[str, Any]] = []
 
     treatments = runs[runs["method"] != reference_method]
@@ -267,6 +270,188 @@ def contrast_table(
     return table.sort_values([*CELL_KEYS, "learning_rate", "method", "preference_strategy"]).reset_index(drop=True)
 
 
+def dpo_vs_kto_table(
+    config: dict[str, Any], runs: pd.DataFrame, dpo_method: str = "sft_dpo", kto_method: str = "sft_kto", n_boot: int = 2000
+) -> pd.DataFrame:
+    """DPO (each negative strategy) minus KTO, paired on seed, train size and learning rate.
+
+    The rows are their own Holm family. A positive difference means DPO is better.
+    """
+    pair = runs[runs["method"].isin([dpo_method, kto_method])]
+    if not (pair["method"] == dpo_method).any() or not (pair["method"] == kto_method).any():
+        return pd.DataFrame()
+    return contrast_table(config, pair, kto_method, n_boot=n_boot)
+
+
+def best_rate_bootstrap(
+    seeds: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    class_count: int,
+    n_boot: int = 2000,
+    random_state: int = 0,
+) -> dict[str, dict[str, float]]:
+    """Best learning rate of the treatment minus best learning rate of the reference.
+
+    `seeds` holds one (y_true, treatment, reference) triple per training seed, where
+    treatment and reference are (learning rates x test items) prediction arrays. The best
+    rate is chosen again inside every replicate (mean over the drawn seeds and items), so
+    the interval includes the noise of picking the rate on the test set. Rates are
+    picked separately for each metric.
+    """
+    rng = np.random.default_rng(random_state)
+    metrics = {
+        "accuracy": _accuracy,
+        "macro_f1": lambda y_true, y_pred: _macro_f1(y_true, y_pred, class_count),
+    }
+
+    def scores(triples, item_index=None):
+        output = {}
+        for name, metric in metrics.items():
+            treatment, reference = [], []
+            for position, (y_true, y_treatment, y_reference) in enumerate(triples):
+                if item_index is not None:
+                    rows = item_index[position]
+                    y_true, y_treatment, y_reference = y_true[rows], y_treatment[:, rows], y_reference[:, rows]
+                treatment.append(metric(y_true, y_treatment))
+                reference.append(metric(y_true, y_reference))
+            output[name] = (np.mean(treatment, axis=0), np.mean(reference, axis=0))
+        return output
+
+    point = scores(seeds)
+    seed_count = len(seeds)
+    replicates = {name: np.empty(n_boot) for name in metrics}
+    for replicate in range(n_boot):
+        drawn = [seeds[index] for index in rng.integers(0, seed_count, size=seed_count)]
+        item_index = [rng.integers(0, len(triple[0]), size=len(triple[0])) for triple in drawn]
+        for name, (treatment, reference) in scores(drawn, item_index).items():
+            replicates[name][replicate] = treatment.max() - reference.max()
+
+    result: dict[str, dict[str, float]] = {}
+    for name in metrics:
+        treatment, reference = point[name]
+        values = replicates[name]
+        p_value = 2 * min((values <= 0).mean(), (values >= 0).mean())
+        result[name] = {
+            "difference": float(treatment.max() - reference.max()),
+            "ci_low": float(np.quantile(values, 0.025)),
+            "ci_high": float(np.quantile(values, 0.975)),
+            "p_value": float(min(1.0, max(p_value, 1.0 / n_boot))),
+            "treatment_best": int(treatment.argmax()),
+            "reference_best": int(reference.argmax()),
+        }
+    return result
+
+
+def dpo_vs_kto_best_rate_table(
+    config: dict[str, Any], runs: pd.DataFrame, dpo_method: str = "sft_dpo", kto_method: str = "sft_kto", n_boot: int = 2000
+) -> pd.DataFrame:
+    """DPO minus KTO, each at its own best learning rate, per train size and DPO strategy.
+
+    Only learning rates run for both methods and seeds present at every one of those rates
+    enter a comparison. The rows are their own Holm family.
+    """
+    labels = canonical_label_ids(config)
+    rows: list[dict[str, Any]] = []
+    dpo_runs = runs[runs["method"] == dpo_method]
+    kto_runs = runs[runs["method"] == kto_method]
+    for keys, dpo in dpo_runs.groupby(["preference_strategy", *CELL_KEYS]):
+        strategy, *cell_values = keys
+        cell = dict(zip(CELL_KEYS, cell_values))
+        kto = kto_runs[(kto_runs["train_size"] == cell["train_size"]) & (kto_runs["data_allocation"] == cell["data_allocation"])]
+        rates = sorted(set(dpo["learning_rate"]) & set(kto["learning_rate"]), key=float)
+        if not rates:
+            continue
+        both = pd.concat([dpo, kto])
+        both = both[both["learning_rate"].isin(rates)]
+        complete = both.groupby("seed").size() == 2 * len(rates)
+        seed_list = sorted(complete[complete].index)
+        if not seed_list:
+            continue
+
+        def stacked(frame, seed, index):
+            arrays = []
+            for rate in rates:
+                path = frame[(frame["seed"] == seed) & (frame["learning_rate"] == rate)]["predictions_path"].iloc[0]
+                predictions = _load_predictions(path, labels).reindex(index)
+                if predictions["y_pred"].isna().any():
+                    raise ValueError(f"Test items differ in {path}.")
+                arrays.append(predictions["y_pred"].to_numpy().astype(int))
+            return np.stack(arrays)
+
+        seeds = []
+        for seed in seed_list:
+            first = dpo[(dpo["seed"] == seed) & (dpo["learning_rate"] == rates[0])]["predictions_path"].iloc[0]
+            reference_index = _load_predictions(first, labels)
+            seeds.append((reference_index["y_true"].to_numpy(), stacked(dpo, seed, reference_index.index),
+                          stacked(kto, seed, reference_index.index)))
+
+        bootstrap = best_rate_bootstrap(seeds, len(labels), n_boot=n_boot)
+        row: dict[str, Any] = {
+            "method": dpo_method, "preference_strategy": strategy, **cell, "reference": kto_method,
+            "learning_rates": " ".join(rates), "seed_count": len(seeds), "test_items": len(seeds[0][0]),
+        }
+        for metric, values in bootstrap.items():
+            row[f"{metric}_difference"] = values["difference"]
+            row[f"{metric}_ci_low"] = values["ci_low"]
+            row[f"{metric}_ci_high"] = values["ci_high"]
+            row[f"{metric}_p_value"] = values["p_value"]
+            row[f"{metric}_best_rate_{dpo_method}"] = rates[values["treatment_best"]]
+            row[f"{metric}_best_rate_{kto_method}"] = rates[values["reference_best"]]
+        rows.append(row)
+
+    table = pd.DataFrame(rows)
+    if table.empty:
+        return table
+    for metric in ["accuracy", "macro_f1"]:
+        table[f"{metric}_p_holm"] = holm_adjust(table[f"{metric}_p_value"].tolist())
+    return table.sort_values([*CELL_KEYS, "preference_strategy"]).reset_index(drop=True)
+
+
+def from_base_contrasts(config: dict[str, Any], runs: pd.DataFrame, n_boot: int = 2000) -> dict[str, pd.DataFrame]:
+    """Paired contrasts of DPO/KTO from the base model. Each table is its own Holm family.
+
+    - zero_shot: did training move the model at all?
+    - sft: same data, steps and batch size, so the matched comparison;
+    - after_sft: the same method, negatives and learning rate started from SFT (more total
+      training; learning rates that were not run after SFT are left out);
+    - kto: DPO minus KTO, both from the base model, at the same seed, size and learning rate;
+    - kto_best_rate: the same, but each method at its own best learning rate.
+    """
+    treatments = runs[runs["method"].isin(FROM_BASE_METHODS)]
+    tables = {}
+
+    # One zero-shot run is paired with every seed and train size.
+    zero_shot = runs[runs["method"] == "zero_shot"]
+    if not zero_shot.empty:
+        copies = treatments[["seed", *CELL_KEYS]].drop_duplicates().assign(
+            method="zero_shot", preference_strategy="na", learning_rate="na",
+            predictions_path=zero_shot["predictions_path"].iloc[0],
+        )
+        tables["zero_shot"] = contrast_table(config, pd.concat([treatments, copies]), "zero_shot", n_boot=n_boot)
+
+    sft = runs[runs["method"] == "sft"]
+    tables["sft"] = contrast_table(config, pd.concat([treatments, sft]), "sft", n_boot=n_boot)
+
+    parts = []
+    for method, strategy in sorted(set(zip(treatments["method"], treatments["preference_strategy"]))):
+        same = treatments[(treatments["method"] == method) & (treatments["preference_strategy"] == strategy)]
+        after = runs[(runs["method"] == f"sft_{method}") & (runs["preference_strategy"] == strategy)]
+        parts.append(contrast_table(config, pd.concat([same, after]), f"sft_{method}", n_boot=n_boot))
+    parts = [part for part in parts if not part.empty]
+    if parts:
+        table = pd.concat(parts, ignore_index=True)
+        for metric in ["accuracy", "macro_f1"]:
+            table[f"{metric}_p_holm"] = holm_adjust(table[f"{metric}_p_value"].tolist())
+        tables["after_sft"] = table
+
+    dpo_vs_kto = dpo_vs_kto_table(config, treatments, "dpo", "kto", n_boot=n_boot)
+    if not dpo_vs_kto.empty:
+        tables["kto"] = dpo_vs_kto
+    best_rate = dpo_vs_kto_best_rate_table(config, treatments, "dpo", "kto", n_boot=n_boot)
+    if not best_rate.empty:
+        tables["kto_best_rate"] = best_rate
+    return tables
+
+
 def write_statistics(config: dict[str, Any], n_boot: int = 2000) -> dict[str, str]:
     tables_dir = ensure_dir(resolve_path(config["project"]["results_root"]) / "tables")
     runs = collect_runs(config)
@@ -284,4 +469,24 @@ def write_statistics(config: dict[str, Any], n_boot: int = 2000) -> dict[str, st
         path = Path(tables_dir) / f"paired_contrasts_vs_{reference_method}.csv"
         contrast_table(config, runs, reference_method, n_boot=n_boot).to_csv(path, index=False)
         outputs[f"contrasts_vs_{reference_method}"] = str(path)
+
+    dpo_vs_kto = dpo_vs_kto_table(config, runs, n_boot=n_boot)
+    if not dpo_vs_kto.empty:
+        path = Path(tables_dir) / "paired_contrasts_dpo_vs_kto.csv"
+        dpo_vs_kto.to_csv(path, index=False)
+        outputs["contrasts_dpo_vs_kto"] = str(path)
+        path = Path(tables_dir) / "paired_contrasts_dpo_vs_kto_best_rate.csv"
+        dpo_vs_kto_best_rate_table(config, runs, n_boot=n_boot).to_csv(path, index=False)
+        outputs["contrasts_dpo_vs_kto_best_rate"] = str(path)
+
+    every_run = collect_runs(config, from_base=True)
+    if every_run["method"].isin(FROM_BASE_METHODS).any():
+        from_base_dir = ensure_dir(Path(tables_dir) / "from_base")
+        path = from_base_dir / "summary_by_configuration.csv"
+        summary_table(config, every_run[every_run["method"].isin([*FROM_BASE_METHODS, "zero_shot"])]).to_csv(path, index=False)
+        outputs["from_base_summary"] = str(path)
+        for reference, table in from_base_contrasts(config, every_run, n_boot=n_boot).items():
+            path = from_base_dir / f"paired_contrasts_vs_{reference}.csv"
+            table.to_csv(path, index=False)
+            outputs[f"from_base_contrasts_vs_{reference}"] = str(path)
     return outputs

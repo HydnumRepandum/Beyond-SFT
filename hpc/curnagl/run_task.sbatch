@@ -74,6 +74,12 @@ if [[ "$MODE" == "smoke" ]]; then
   TRAIN_SIZE=50; RUN_SEEDS="${SEEDS%% *}"; RUN_RATES="${LEARNING_RATES##* }"; RUN_SAMPLES=2
   POST_METHODS="${SMOKE_POST_METHODS:-dpo}"
 fi
+PROTOCOL_ARGS=(--skip-base-start --post-methods $POST_METHODS)
+if [[ "${FROM_BASE:-0}" == "1" ]]; then
+  # Cold-start check: only DPO and KTO from the base model, on cells the main run has finished.
+  RUN_GENERATION=0; PROTOCOL_ARGS=(--from-base); RUN_RATES="$FROM_BASE_LEARNING_RATES"
+  [[ "$MODE" == "smoke" ]] && RUN_RATES="${FROM_BASE_LEARNING_RATES##* }"
+fi
 
 # ------------------------------------------------------------------ environment
 module purge >/dev/null 2>&1 || true
@@ -173,8 +179,8 @@ finish() {  # status exit_code
 # ------------------------------------------------------------------ the task
 RC=0
 run_step protocol python scripts/train.py protocol --config "$RUNTIME_CONFIG" --task "$TASK" \
-  --seeds $RUN_SEEDS --train-sizes $TRAIN_SIZE --learning-rates $RUN_RATES --skip-base-start \
-  --post-methods $POST_METHODS || RC=$?
+  --seeds $RUN_SEEDS --train-sizes $TRAIN_SIZE --learning-rates $RUN_RATES \
+  "${PROTOCOL_ARGS[@]}" || RC=$?
 if [[ $RC -eq 0 && "$RUN_GENERATION" == "1" ]]; then
   SAMPLE_ARGS=(); [[ "$RUN_SAMPLES" -gt 0 ]] && SAMPLE_ARGS=(--sample "$RUN_SAMPLES")
   run_step logprob-vs-generation python scripts/compare_scoring.py --config "$RUNTIME_CONFIG" --task "$TASK" \
