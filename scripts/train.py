@@ -671,6 +671,9 @@ def _run_from_base(args: argparse.Namespace, config: dict) -> None:
     cells = [(seed, size) for size in args.train_sizes for seed in seeds]
 
     needed = [f"{name}.csv" for name in [*FROM_BASE_STRATEGIES, f"kto_{kto_strategy}"]]
+    baseline_dir = resolve_path(config["project"]["outputs_root"]) / "runs" / "baseline"
+    if not (baseline_dir / "predictions_test.csv").exists():
+        _run("score.py", *base)  # zero-shot reference, deterministic
     for seed, size in cells:
         preferences_dir = create_stage_run_dir(config, seed, size, "shared", "preferences")
         if not all((preferences_dir / name).exists() for name in needed):
@@ -688,7 +691,8 @@ def _run_from_base(args: argparse.Namespace, config: dict) -> None:
             if not _is_done(create_stage_run_dir(config, seed, size, "shared", f"kto_{kto_strategy}_from_base{tag}")):
                 _run("train.py", "kto", *cell, *lr_args, "--start-from", "base")
 
-    _run("stats.py", *base)
+    # Only the from-base tables: the main tables stay as the main protocol wrote them.
+    _run("stats.py", *base, "--from-base-only")
 
 
 def _run_protocol(args: argparse.Namespace, config: dict) -> None:

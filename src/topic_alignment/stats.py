@@ -452,12 +452,20 @@ def from_base_contrasts(config: dict[str, Any], runs: pd.DataFrame, n_boot: int 
     return tables
 
 
-def write_statistics(config: dict[str, Any], n_boot: int = 2000) -> dict[str, str]:
+def write_statistics(config: dict[str, Any], n_boot: int = 2000, from_base_only: bool = False) -> dict[str, str]:
+    """Main tables from the main protocol's runs, and tables/from_base/ when DPO/KTO from base exist.
+
+    With `from_base_only` the main tables are left untouched, so a from-base run cannot
+    overwrite them (for example after old outputs were deleted from /scratch).
+    """
     tables_dir = ensure_dir(resolve_path(config["project"]["results_root"]) / "tables")
-    runs = collect_runs(config)
-    if runs.empty:
+    every_run = collect_runs(config, from_base=True)
+    if every_run.empty:
         raise RuntimeError("No finished runs found under the configured outputs_root.")
+    runs = every_run[~every_run["method"].isin(FROM_BASE_METHODS)]
     outputs: dict[str, str] = {}
+    if from_base_only or runs.empty:
+        return {**outputs, **_write_from_base(config, tables_dir, every_run, n_boot)}
 
     summary_path = tables_dir / "summary_by_configuration.csv"
     summary_table(config, runs).to_csv(summary_path, index=False)
@@ -479,7 +487,12 @@ def write_statistics(config: dict[str, Any], n_boot: int = 2000) -> dict[str, st
         dpo_vs_kto_best_rate_table(config, runs, n_boot=n_boot).to_csv(path, index=False)
         outputs["contrasts_dpo_vs_kto_best_rate"] = str(path)
 
-    every_run = collect_runs(config, from_base=True)
+    outputs.update(_write_from_base(config, tables_dir, every_run, n_boot))
+    return outputs
+
+
+def _write_from_base(config: dict[str, Any], tables_dir, every_run: pd.DataFrame, n_boot: int) -> dict[str, str]:
+    outputs: dict[str, str] = {}
     if every_run["method"].isin(FROM_BASE_METHODS).any():
         from_base_dir = ensure_dir(Path(tables_dir) / "from_base")
         path = from_base_dir / "summary_by_configuration.csv"

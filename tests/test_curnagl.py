@@ -315,8 +315,10 @@ def test_from_base_trains_dpo_and_kto_without_any_sft(tmp_path, monkeypatch):
     (done / "predictions_test.csv").write_text("x")
     train._run_protocol(args, config)
     assert rebuilt == [(11, "100")]
-    assert [call[0] for call in calls] == ["train.py"] * 11 + ["stats.py"]  # 2 sizes x 2 rates x 3, minus the finished one
-    for call in calls[:-1]:
+    # The zero-shot reference is scored again when it is missing; stats write only the from-base tables.
+    assert [call[0] for call in calls] == ["score.py"] + ["train.py"] * 11 + ["stats.py"]
+    assert calls[-1][-1] == "--from-base-only"  # 2 sizes x 2 rates x 3, minus the finished one
+    for call in calls[1:-1]:
         assert call[1] in {"dpo", "kto"} and call[call.index("--start-from") + 1] == "base"
         assert "hard_negative" not in call
 
@@ -440,3 +442,36 @@ def test_rebuilt_preferences_match_the_main_protocol(tmp_path):
     for name in ["random_wrong.csv", "all_wrong.csv", "kto_all_wrong.csv"]:
         pd.testing.assert_frame_equal(pd.read_csv(main / name), pd.read_csv(rebuilt / name))
     assert not (rebuilt / "hard_negative.csv").exists()
+
+
+def test_from_base_only_statistics_leave_the_main_tables_alone(tmp_path):
+    import numpy as np
+    import pandas as pd
+
+    from topic_alignment.config import canonical_label_ids, learning_rate_tag
+    from topic_alignment.stats import write_statistics
+    from topic_alignment.utils import resolve_path
+
+    _, config = _from_base_args(tmp_path)
+    runs_root = resolve_path(config["project"]["outputs_root"]) / "runs"
+    tables = resolve_path(config["project"]["results_root"]) / "tables"
+    tables.mkdir(parents=True)
+    (tables / "summary_by_configuration.csv").write_text("kept")
+    labels = canonical_label_ids(config)
+    rng = np.random.default_rng(0)
+    gold = rng.choice(labels, size=60)
+    # Only from-base runs survive (old main-protocol outputs deleted), no zero-shot either.
+    for seed in (11, 22):
+        for method in ("dpo", "kto"):
+            folder = runs_root / f"seed_{seed}/train_50/allocation_shared/{method}_all_wrong_from_base{learning_rate_tag(1e-4)}"
+            folder.mkdir(parents=True)
+            pd.DataFrame({"example_id": range(60), "label": gold, "predicted_label": gold}).to_csv(
+                folder / "predictions_test.csv", index=False)
+            (folder / "metadata.json").write_text(json.dumps({"method": method, "seed": seed, "train_size": "50",
+                "preference_strategy": "all_wrong", "learning_rate_override": 1e-4}))
+
+    for from_base_only in (True, False):
+        outputs = write_statistics(config, n_boot=50, from_base_only=from_base_only)
+        assert "summary" not in outputs and "from_base_summary" in outputs
+        assert (tables / "summary_by_configuration.csv").read_text() == "kept"
+    assert len(pd.read_csv(outputs["from_base_contrasts_vs_kto"])) == 1
