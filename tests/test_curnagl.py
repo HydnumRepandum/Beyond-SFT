@@ -475,3 +475,10 @@ def test_from_base_only_statistics_leave_the_main_tables_alone(tmp_path):
         assert "summary" not in outputs and "from_base_summary" in outputs
         assert (tables / "summary_by_configuration.csv").read_text() == "kept"
     assert len(pd.read_csv(outputs["from_base_contrasts_vs_kto"])) == 1
+
+
+def test_from_base_job_never_rewrites_the_main_tables():
+    script = (REPO / "hpc" / "curnagl" / "run_task.sbatch").read_text()
+    stats_lines = [line for line in script.splitlines() if "scripts/stats.py" in line]
+    assert stats_lines and all('"${STATS_ARGS[@]}"' in line for line in stats_lines)
+    assert 'STATS_ARGS=(--from-base-only)' in script

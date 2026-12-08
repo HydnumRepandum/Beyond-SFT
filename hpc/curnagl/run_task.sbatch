@@ -187,7 +187,9 @@ if [[ $RC -eq 0 && "$RUN_GENERATION" == "1" ]]; then
     --train-size "$TRAIN_SIZE" --seeds $RUN_SEEDS "${SAMPLE_ARGS[@]}" || RC=$?
 fi
 if [[ $RC -eq 0 ]]; then
-  run_step stats python scripts/stats.py --config "$RUNTIME_CONFIG" --task "$TASK" || RC=$?
+  # A from-base run writes only tables/from_base/ and never rewrites the main tables.
+  STATS_ARGS=(); [[ "${FROM_BASE:-0}" == "1" ]] && STATS_ARGS=(--from-base-only)
+  run_step stats python scripts/stats.py --config "$RUNTIME_CONFIG" --task "$TASK" "${STATS_ARGS[@]}" || RC=$?
 fi
 
 if [[ $RC -eq 0 ]]; then
